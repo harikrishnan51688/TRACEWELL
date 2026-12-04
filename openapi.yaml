@@ -1,0 +1,4200 @@
+openapi: 3.1.0
+info:
+  title: Sethu Platform API
+  version: 0.1.0
+  summary: Hosted DIDs, credential schemas, verifiable credentials and assets on a Sethu chain.
+  description: |
+    The developer-facing service over a Sethu chain. Teams call it with an API
+    key; the platform generates and keeps every private key, signs chain events
+    and credentials on the team's behalf, and never puts personal data on chain.
+
+    **Authentication.** Team operations take `Authorization: Bearer <api key>`
+    (keys look like `sk_sethu_` + 43 base64url characters and are issued by the
+    operator with `createTeam`). Operator operations take
+    `Authorization: Bearer <admin token>`. A missing, malformed or wrong
+    credential answers 401 `UNAUTHORIZED`; a team key is never accepted on an
+    operator route nor the admin token on a team route.
+
+    **Tenant isolation.** A team sees and acts only on DIDs its wallet holds and
+    on credentials it issued or holds. Naming another team's DID or credential
+    answers 404 `NOT_FOUND`, exactly as if it did not exist.
+
+    **Errors.** Every error has the body
+    `{"error": {"code": "<UPPER_SNAKE>", "message": "<text>"}}`, with extra
+    fields for some codes (see `ErrorDetail`). Every chain write waits for the
+    block result; an unreachable chain answers 502 `CHAIN_UNAVAILABLE` within
+    the platform's 10-second outbound timeout.
+
+    **Limits.** Request bodies are capped at 262144 bytes (256 KiB); a larger
+    body answers 413 `PAYLOAD_TOO_LARGE`. Any operation may answer this 413,
+    including those that list no request body or do not list the response.
+
+    **Rate limits.** Team operations are limited per team, and the public
+    operations that read the chain or database (`verifyCredential`,
+    `resolveDid`, `getSchemaDocument`, `getStatusListCredential`) per client
+    address, each by a token bucket. `health`, `getOpenapi` and the admin
+    operations are not limited. A call over its limit answers 429
+    `RATE_LIMITED` with a `Retry-After` header (whole seconds, at least 1);
+    nothing has been done, so retrying after that is safe. Any limited
+    operation may answer this 429, including those that do not list it.
+
+    **Timestamps.** Chain timestamps (`created_at`, `updated_at`, `requested_at`
+    on chain records) are Unix milliseconds. Credential validity times are
+    RFC 3339 strings, as in the W3C VC Data Model 2.0.
+  license:
+    name: Test data only
+    identifier: LicenseRef-Sethu-PoC
+servers:
+  - url: /
+    description: The platform serving this document (used by the /docs page)
+  - url: http://127.0.0.1:8090
+    description: Default local address (SETHU_PLATFORM_ADDR)
+tags:
+  - name: public
+    description: No credentials needed.
+  - name: dids
+    description: DIDs held in the team's wallet.
+  - name: schemas
+    description: Credential schemas and issuer requests.
+  - name: credentials
+    description: Issuing, holding, presenting and managing credentials.
+  - name: assets
+    description: Asset records and their ownership.
+  - name: admin
+    description: Operator operations.
+  - name: accounts
+    description: "Console accounts: sign-up, sessions, operator approval and password resets."
+  - name: operators
+    description: "Operators of the console: owners and operators, each with their own sign-in, and the log of what they changed."
+
+security: []
+
+paths:
+  /health:
+    get:
+      operationId: health
+      tags: [public]
+      summary: Liveness of the platform
+      security: []
+      responses:
+        "200":
+          description: The platform is running; `degraded` while the chain does not answer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+  /openapi.yaml:
+    get:
+      operationId: getOpenapi
+      tags: [public]
+      summary: This document
+      security: []
+      responses:
+        "200":
+          description: The OpenAPI document.
+          content:
+            application/yaml:
+              schema: { type: string }
+
+  /docs:
+    get:
+      operationId: getDocs
+      tags: [public]
+      summary: Interactive API reference (Swagger UI)
+      description: |
+        Swagger UI over this document. Use **Authorize** with a team API key (or the admin
+        token for operator routes), then **Try it out** on any operation.
+      security: []
+      responses:
+        "200":
+          description: An HTML page.
+          content:
+            text/html:
+              schema: { type: string }
+
+  /schemas/{schema_id}:
+    get:
+      operationId: getSchemaDocument
+      tags: [public]
+      summary: A registered schema document, byte for byte
+      description: |
+        The exact bytes whose SHA-256 is the chain's `schema_hash`. This is the
+        URL (`{SETHU_PLATFORM_PUBLIC_URL}/schemas/{schema_id}`) that credentials
+        carry in `credentialSchema.id` and the chain records as `schema_uri`.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/SchemaId"
+      responses:
+        "200":
+          description: The JSON Schema (draft 2020-12) document with `x-sethu-disclosable` and `x-sethu-credential-type`.
+          content:
+            application/schema+json:
+              schema: { $ref: "#/components/schemas/SchemaDocument" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /status/{list_id}:
+    get:
+      operationId: getStatusListCredential
+      tags: [public]
+      summary: A Bitstring Status List credential built from the chain
+      description: |
+        A VC-JWT (`typ` `vc+jwt`) of type `BitstringStatusListCredential`,
+        signed by the list's issuer, whose `encodedList` reflects the chain's
+        set bits for the list. `validFrom` is the time it was built; the same
+        credential is served until the list changes on chain. Only lists
+        created by this platform are served (404 otherwise).
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/ListId"
+      responses:
+        "200":
+          description: The compact JWS.
+          content:
+            application/vc+jwt:
+              schema: { type: string }
+        "304":
+          description: "The client's copy (its `If-None-Match` ETag) is current. Answers carry `Cache-Control` and an `ETag`."
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/resolve/{did}:
+    get:
+      operationId: resolveDid
+      tags: [public]
+      summary: Resolve a DID
+      description: |
+        `did:sethu` is resolved by the chain's resolver and passed through;
+        `did:key` (Ed25519) is resolved locally without the chain. The body is
+        a W3C DID resolution result; a deactivated DID answers 410 with the
+        same shape.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/AnyDid"
+      responses:
+        "200":
+          description: The DID is active.
+          content:
+            application/did-resolution+json:
+              schema: { $ref: "#/components/schemas/DidResolution" }
+        "410":
+          description: The DID is deactivated.
+          content:
+            application/did-resolution+json:
+              schema: { $ref: "#/components/schemas/DidResolution" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404":
+          description: "The `did:sethu` DID is unknown. The body is the chain resolver's, not the platform error body."
+          content:
+            application/did-resolution+json:
+              schema:
+                type: object
+                required: [didDocument, didDocumentMetadata, didResolutionMetadata]
+                properties:
+                  didDocument: { type: "null" }
+                  didDocumentMetadata: { type: object }
+                  didResolutionMetadata:
+                    type: object
+                    required: [error]
+                    properties:
+                      error: { type: string, enum: [notFound] }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/signup:
+    post:
+      operationId: signup
+      tags: [accounts]
+      summary: Ask for a console account
+      description: |
+        Creates a `pending` account for a new team; an operator approves or
+        rejects it (`approveAccount`, `rejectAccount`). Nothing can be done with
+        the account until it is approved. The email is trimmed and lowercased
+        (at most 254 characters, one `@` with text on both sides) and is unique;
+        the password is 12 to 128 characters; `team_name` is 1 to 128 and
+        `contact_name` 1 to 100 characters after trimming. A team name held by
+        an existing team or a pending or active account answers 409. Sign-ups
+        are also capped across all callers: over the cap the answer is 429
+        with `Retry-After`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SignupRequest" }
+      responses:
+        "202":
+          description: The account, unverified until the emailed code is entered (`verifySignup`). The password hash is never shown.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/signup/verify:
+    post:
+      operationId: verifySignup
+      tags: [accounts]
+      summary: Verify a sign-up's email with the emailed code
+      description: |
+        The 6-digit code emailed at sign-up (valid 15 minutes, single use, void
+        after 5 wrong tries) verifies the email; the account then waits for an
+        organiser (`pending`). Until then it is not listed to organisers and
+        cannot sign in (403 `EMAIL_UNVERIFIED`). 400 `INVALID_CODE` for a
+        wrong, used or expired code; 409 when another team took the name meanwhile.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code]
+              additionalProperties: false
+              properties:
+                email: { type: string }
+                code: { type: string }
+      responses:
+        "200":
+          description: The verified account, now pending.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/signup/resend:
+    post:
+      operationId: resendSignupCode
+      tags: [accounts]
+      summary: Email a new verification code
+      description: Always 202, whatever the email; at most one code a minute and five an hour per address.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EmailOnly" }
+      responses:
+        "202": { description: Accepted. }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+
+  /v1/account/password-reset:
+    post:
+      operationId: requestPasswordReset
+      tags: [accounts]
+      summary: Email a password reset code
+      description: |
+        A verified team account gets a 6-digit reset code by email (valid 15
+        minutes, single use). Always 202, whatever the email, so the answer
+        never says whether an account exists.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EmailOnly" }
+      responses:
+        "202": { description: Accepted. }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+
+  /v1/account/password-reset/confirm:
+    post:
+      operationId: confirmPasswordReset
+      tags: [accounts]
+      summary: Set a new password with the emailed code
+      description: |
+        The reset code and a new password (12 to 128 characters) set the
+        password and end every session of the account. Every code failure is
+        400 `INVALID_CODE`; wrong codes count toward the email's sign-in lock
+        (429 while locked). Without access to the email, ask an organiser.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code, new_password]
+              additionalProperties: false
+              properties:
+                email: { type: string }
+                code: { type: string }
+                new_password: { type: string, minLength: 12, maxLength: 128 }
+      responses:
+        "204": { description: The password is set. }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/session:
+    post:
+      operationId: createSession
+      tags: [accounts]
+      summary: Sign a team's account in
+      description: |
+        Checks the email (normalized as in `signup`) and password and returns a
+        session token (`ss_sethu_` + 43 base64url characters) for 12 hours; it
+        cannot be refreshed. A pending account gets a session that works only on
+        `getAccount` and `changePassword` (team routes answer 403
+        `ACCOUNT_PENDING` until approval). A wrong password and an unknown email
+        both answer 401. A rejected account answers 403 `ACCOUNT_REJECTED`, a
+        disabled team 403 `TEAM_DISABLED`. After 10 failed attempts for one
+        email within 15 minutes, that email answers 429 (even with the right
+        password) until the oldest failure is 15 minutes old.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SessionRequest" }
+      responses:
+        "200":
+          description: The session.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamSession" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/session/logout:
+    post:
+      operationId: logout
+      tags: [accounts]
+      summary: End the bearer's session
+      description: |
+        Ends the team or operator session sent as `Authorization: Bearer
+        <session token>`. Anything that is not a live session (an API key, the
+        admin token, an ended or expired session) answers 401.
+      security: []
+      responses:
+        "204": { description: The session is ended. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/session:
+    post:
+      operationId: createAdminSession
+      tags: [admin]
+      summary: Sign the operator in
+      description: |
+        Exchanges the admin login (user ID and password, set with
+        `setAdminLogin`) for an operator session token (12 hours, no refresh)
+        that admin routes accept in place of the admin token. The admin token
+        is not accepted here. Before any admin login is set it answers 409
+        `ADMIN_LOGIN_NOT_SET`. An unknown user ID or a wrong password answers
+        401 alike. After 10 failed attempts in total within 15 minutes,
+        operator sign-in answers 429 (even with the right password) until the
+        oldest failure is 15 minutes old; the admin token itself keeps working
+        on admin routes. Operator sessions end when the platform restarts.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminSessionRequest" }
+      responses:
+        "200":
+          description: The session.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSession" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/AdminLoginNotSet" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/account:
+    get:
+      operationId: getAccount
+      tags: [accounts]
+      summary: The signed-in account
+      description: |
+        Works for pending accounts too. An API key answers 403
+        `SESSION_REQUIRED`; a session whose team is disabled answers 401.
+      security:
+        - teamSession: []
+      responses:
+        "200":
+          description: The account.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/account/team:
+    put:
+      operationId: setAccountTeam
+      tags: [accounts]
+      summary: Name the hackathon team this account belongs to
+      description: |
+        `{suggested_team_name: name | null}`: the leader's team name, which
+        must be an existing team's (case and extra spaces ignored). Naming
+        your own team makes you the leader; another team's makes you a member
+        of it; null clears it. The operators see members under their
+        leader's team. Answers `{suggested_team_name, team_role}`, where
+        `team_role` is `leader`, `member` or null. `GET /v1/account` gives
+        the same two fields.
+      security:
+        - teamSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [suggested_team_name]
+              properties:
+                suggested_team_name: { type: [string, "null"], maxLength: 128 }
+      responses:
+        "200": { description: "`{suggested_team_name, team_role}`." }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/account/password:
+    post:
+      operationId: changePassword
+      tags: [accounts]
+      summary: Change the signed-in account's password
+      description: |
+        Needs the current password; a wrong one answers 400 `VALIDATION_FAILED`
+        with `errors: ["current_password is wrong"]` (not 401: the session is
+        still valid) and counts toward the email's sign-in lock (see
+        `createSession`). The new password follows the `signup` rule (12 to 128
+        characters), else 400 `VALIDATION_FAILED`. Every other session of the
+        account ends; this one stays. 401 means the session itself is not live.
+      security:
+        - teamSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangePasswordRequest" }
+      responses:
+        "204": { description: The password is changed. }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/api-keys:
+    get:
+      operationId: listApiKeys
+      tags: [accounts]
+      summary: The team's API keys
+      description: |
+        Newest first, revoked keys included. Secrets are never listed.
+        `status` is `pending` until the operator approves the key (then
+        `active`) or rejects it (`rejected`); only an active, unrevoked key
+        works. `last_used_at` is updated at most once a minute per key. A pending
+        account answers 403 `ACCOUNT_PENDING`; an API key answers 403
+        `SESSION_REQUIRED`.
+      security:
+        - teamSession: []
+      responses:
+        "200":
+          description: The keys.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiKeyList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: createApiKey
+      tags: [accounts]
+      summary: Create an API key
+      description: |
+        The secret (`api_key`) is in this response only. The key starts
+        `pending`: until the operator approves it, requests with it answer
+        401 as a wrong key does. A team may hold 10 pending or active keys;
+        one more answers 409 `TOO_MANY_KEYS` until a key is revoked or
+        rejected. The label is 1 to 20 characters after trimming, else 400
+        `VALIDATION_FAILED`.
+      security:
+        - teamSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateApiKeyRequest" }
+      responses:
+        "201":
+          description: The new key.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreatedApiKey" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/api-keys/{key_id}/revoke:
+    post:
+      operationId: revokeApiKey
+      tags: [accounts]
+      summary: Revoke an API key
+      description: |
+        The key stops working at once. Revoking a revoked key returns it
+        unchanged. Another team's or an unknown key answers 404.
+      security:
+        - teamSession: []
+      parameters:
+        - name: key_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The key, with `revoked_at` set.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiKey" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/verify:
+    post:
+      operationId: verifyCredential
+      tags: [public]
+      summary: Verify a credential or presentation
+      description: |
+        Runs the Sethu verifier against the chain with the server's current
+        time. Accepts a VC-JWT, an SD-JWT (with or without a key binding JWT)
+        or a VP-JWT. It always answers 200 with a report, even for input that
+        is not a credential at all (then the only check is a failed `format`);
+        a failed chain read fails the checks that needed it. 400 is for a
+        body that is not JSON, has no string `credential`, has a `nonce` or
+        `audience` that is not a string, or has unknown fields. `nonce` and
+        `audience` are passed to the verifier. Schema documents are fetched
+        only from public addresses (unless
+        `SETHU_PLATFORM_ALLOW_PRIVATE_SCHEMA_HOSTS` is set), without
+        redirects and up to 1 MiB; a failed fetch is the `schema_match`
+        detail `schema document could not be fetched`, and a failed node
+        read is `the node could not be read`, without the reason.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VerifyRequest" }
+      responses:
+        "200":
+          description: The verification report.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VerificationReport" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+
+  /v1/dids:
+    post:
+      operationId: createDid
+      tags: [dids]
+      summary: Create a DID in the team's wallet
+      description: |
+        Generates an Ed25519 key inside the platform, stores it (encrypted) as
+        pending, commits `DidCreated` on chain and marks the key active once
+        the chain has committed. A definite rejection (422) deletes the key. If
+        the outcome is unknown (502 `CHAIN_UNAVAILABLE`, with the new `did` in
+        the error body) the key is kept pending: the DID is not listed, and
+        `getDid` or any other use of it promotes it if the chain has it, else
+        answers 404.
+
+        A `label` must be unique among the team's DIDs (case and extra spaces
+        ignored): one another DID has answers 409 `CONFLICT` with that DID as
+        `did` in the error body, and nothing is created. DIDs without a label
+        are not limited.
+
+        A team's DIDs (all ever created, deactivated ones included, and those
+        not deactivated) and its issuer DIDs (the `issuer` role, or having
+        asked for issuer status) are limited by lifetime quotas. Over one: 403
+        `QUOTA_EXCEEDED`, naming it in `quota`; `getAccount` shows the
+        team's quotas and use.
+
+        `label` and `role` are optional; `role` is `issuer`, `holder` or
+        `verifier` (anything else is 400 `BAD_REQUEST`) and can be changed
+        later with `setDidRole`.
+      security:
+        - teamApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateDidRequest" }
+      responses:
+        "201":
+          description: The DID as the chain now resolves it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Did" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+    get:
+      operationId: listDids
+      tags: [dids]
+      summary: The team's DIDs
+      security:
+        - teamApiKey: []
+      responses:
+        "200":
+          description: Every committed DID in the team's wallet, oldest first. A DID whose creation has not been confirmed is not listed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DidList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/dids/{did}:
+    get:
+      operationId: getDid
+      tags: [dids]
+      summary: One of the team's DIDs
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/Did"
+      responses:
+        "200":
+          description: The DID as the chain resolves it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Did" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/dids/{did}/services:
+    put:
+      operationId: updateDidServices
+      tags: [dids]
+      summary: Replace the DID's service endpoints
+      description: |
+        Commits `DidUpdated` with the DID's current keys unchanged and the
+        given services. Checked against the chain's limits before anything is
+        submitted: at most 8 services, `service_id` matching
+        `^[A-Za-z0-9._-]{1,128}$` and unique. Key rotation is not offered.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/Did"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateServicesRequest" }
+      responses:
+        "200":
+          description: The DID as the chain now resolves it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Did" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/dids/{did}/deactivate:
+    post:
+      operationId: deactivateDid
+      tags: [dids]
+      summary: Deactivate the DID (permanent)
+      description: Commits `DidDeactivated`. A DID that is already deactivated answers 409 `CONFLICT`. No request body is needed.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/Did"
+      responses:
+        "200":
+          description: The DID, now deactivated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Did" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/dids/{did}/label:
+    put:
+      operationId: setDidLabel
+      tags: [dids]
+      summary: Name the DID for the team
+      description: |
+        Sets the team's own label for the DID: trimmed, at most 20
+        characters; a blank or `null` label clears it. The label is stored on
+        the platform only, never on chain. `label` must be present. A label
+        another of the team's DIDs has (case and extra spaces ignored) answers
+        409 `CONFLICT` with that DID as `did` in the error body. A deactivated
+        DID's label cannot change either (409 `CONFLICT`).
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/Did"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SetDidLabelRequest" }
+      responses:
+        "200":
+          description: The DID with its new label.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Did" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/dids/{did}/role:
+    put:
+      operationId: setDidRole
+      tags: [dids]
+      summary: Say what the team uses the DID for
+      description: |
+        Sets the DID's role: `issuer`, `holder` or `verifier`; `null` clears
+        it. The role is the team's own note, stored on the platform only,
+        never on chain, and grants nothing (issuing still needs the
+        operator's approval on chain). `role` must be present; any other
+        value is 400 `BAD_REQUEST`. A deactivated DID is final: changing its
+        role answers 409 `CONFLICT`. Making one more DID an issuer than the
+        team's `issuer_dids` quota answers 403 `QUOTA_EXCEEDED`.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/Did"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SetDidRoleRequest" }
+      responses:
+        "200":
+          description: The DID with its new role.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Did" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/schemas:
+    post:
+      operationId: registerSchema
+      tags: [schemas]
+      summary: Register a credential schema
+      description: |
+        The schema starts `pending`: no issuer can be requested or credential
+        issued against it until the operator approves it.
+
+        Builds the schema document from `json_schema` (which must be a draft
+        2020-12 object schema) with `x-sethu-disclosable` and
+        `x-sethu-credential-type` added, stores its bytes, and commits
+        `SchemaRegistered` signed by `author_did` with
+        `schema_uri = {SETHU_PLATFORM_PUBLIC_URL}/schemas/{schema_id}` and
+        `schema_hash` = SHA-256 of the bytes. `author_did` must be one of the
+        team's DIDs (else 404). `disclosable` names top-level properties that
+        an SD-JWT credential may disclose selectively; never `id`.
+
+        The schema ID `approved` is reserved (`listApprovedSchemas` lives at
+        `/v1/schemas/approved`): 400 `VALIDATION_FAILED`.
+
+        A repeat of a registration the chain does not hold yet may change
+        the document; a changed document makes the schema `pending` again,
+        whatever the operator decided for the earlier one.
+      security:
+        - teamApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterSchemaRequest" }
+      responses:
+        "201":
+          description: The registered schema.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Schema" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+    get:
+      operationId: listSchemas
+      tags: [schemas]
+      summary: The team's schemas
+      description: |
+        The schemas the calling team registered, in any `status`, oldest
+        first; schemas the operator deleted are left out. Another team's
+        schema the team may issue against is in `listApprovedSchemas`.
+      security:
+        - teamApiKey: []
+      responses:
+        "200":
+          description: The schemas, each with its chain state and status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SchemaList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/schemas/approved:
+    get:
+      operationId: listApprovedSchemas
+      tags: [schemas]
+      summary: Every team's approved schemas
+      description: |
+        Every `active` schema registered through this platform, by any team,
+        that the operator has not deleted, oldest first, each with the
+        registering team's name: the schemas any team can ask to issue
+        against and issue against.
+      security:
+        - teamApiKey: []
+      responses:
+        "200":
+          description: The schemas, each with its chain state, status and team name.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovedSchemaList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/schemas/{schema_id}:
+    get:
+      operationId: getSchema
+      tags: [schemas]
+      summary: A schema's chain state and document URL
+      description: Any schema on chain, any team's, deleted or not. `status` is present when this platform stores the schema, and `credential_type` and `disclosable` when it stores the document.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/SchemaId"
+      responses:
+        "200":
+          description: The schema.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Schema" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/issuers:
+    post:
+      operationId: requestIssuer
+      tags: [schemas]
+      summary: Ask to become an issuer of a schema
+      description: |
+        Commits `IssuerRequested` signed by `issuer_did`, which must be one of
+        the team's DIDs (else 404). An operator then approves or revokes it.
+        A schema registered through this platform must be `active` (else 409
+        `SCHEMA_NOT_APPROVED`); it may be any team's.
+        A DID that is not yet one of the team's issuer DIDs (issuer role, or
+        asked before) answers 403 `QUOTA_EXCEEDED` once the team has used its
+        `issuer_dids` quota.
+      security:
+        - teamApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IssuerRequestBody" }
+      responses:
+        "201":
+          description: The issuer record, status `Requested`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Issuer" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/SchemaNotApproved" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/issuers/{issuer_did}/schemas/{schema_id}:
+    get:
+      operationId: getIssuer
+      tags: [schemas]
+      summary: Where an issuer stands for a schema
+      description: The chain's issuer record for any DID and schema.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/IssuerDid"
+        - $ref: "#/components/parameters/SchemaId"
+      responses:
+        "200":
+          description: The issuer record.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Issuer" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/credentials:
+    post:
+      operationId: issueCredential
+      tags: [credentials]
+      summary: Issue a credential
+      description: |
+        `schema_id` must be `active` on this platform (else 409
+        `SCHEMA_NOT_APPROVED`). `issuer_did` must be one of the team's DIDs
+        (else 404) and approved on chain for `schema_id` (else 403
+        `ISSUER_NOT_APPROVED`). `claims` (the
+        `credentialSubject` without `id`) must validate against the schema
+        document (else 400 `VALIDATION_FAILED` listing the errors).
+        `holder_did` is any `did:sethu` or `did:key` that resolves. The
+        format is `vc+sd-jwt` when the schema has disclosable claims,
+        otherwise `vc+jwt`. Each credential gets a revocation and a suspension
+        status entry; a full status list answers 409 `STATUS_LIST_FULL`. The
+        credential is stored for the issuing team and, when the holder DID
+        belongs to a team on this platform, for that team too.
+
+        The schema document must be one this platform serves (registered
+        through it). `valid_until`, when given, must be later than now and is stored as UTC whole seconds (`YYYY-MM-DDTHH:MM:SSZ`). A
+        holder DID that does not resolve or is deactivated is 400
+        `VALIDATION_FAILED`. Status lists (one per issuer, schema and purpose,
+        `list_id` = `"sl-"` + hex of the first 16 bytes of
+        SHA-256(`"{issuer_did}|{schema_id}|{revocation|suspension}"`)) are
+        created on chain at the first issuance; repeating an issuance that
+        timed out (502) is safe. When the chain already holds that `list_id`
+        for another issuer, schema or purpose, `"{list_id}-1"` to
+        `"{list_id}-8"` are tried in order and the first that is free (or
+        already this issuer's) is used and kept for later issuances; the
+        credential's status entries name the list actually used. If all nine
+        are taken, 409 `CONFLICT`.
+      security:
+        - teamApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IssueCredentialRequest" }
+      responses:
+        "201":
+          description: The issued credential.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Credential" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/IssuerNotApproved" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/StatusListFull" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+    get:
+      operationId: listCredentials
+      tags: [credentials]
+      summary: Credentials the team issued or holds
+      security:
+        - teamApiKey: []
+      parameters:
+        - name: role
+          in: query
+          required: true
+          description: "`issued`: credentials the team issued; `held`: credentials held by the team's DIDs. A missing or unknown role is 400."
+          schema: { $ref: "#/components/schemas/CredentialRole" }
+        - name: did
+          in: query
+          required: false
+          description: Only credentials whose issuer (for `issued`) or holder (for `held`) is this DID.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The credentials, newest first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CredentialList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/credentials/import:
+    post:
+      operationId: importCredential
+      tags: [credentials]
+      summary: Store a credential issued elsewhere in the team's wallet
+      description: |
+        Verifies the credential at the server's time, with no nonce or
+        audience (holder binding not required). It must pass the `format` and
+        `signature` checks, else 400 `VALIDATION_FAILED` listing them; other
+        failed checks (revocation, expiry, ...) do not stop the import, and
+        the stored record's status reads the chain. A presentation (a VP-JWT,
+        or an SD-JWT with a key binding JWT) is not a credential and is 400. It is stored as a `held` copy when
+        `credentialSubject.id` is one of the team's DIDs; otherwise 404.
+        Importing the same credential string again is idempotent: 200 with the
+        existing record (201 the first time). The same credential ID with a
+        different string is 409 `CONFLICT`.
+      security:
+        - teamApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ImportCredentialRequest" }
+      responses:
+        "201":
+          description: The stored credential.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Credential" }
+        "200":
+          description: The team already held this credential; the existing record.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Credential" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/credentials/{credential_id}:
+    get:
+      operationId: getCredential
+      tags: [credentials]
+      summary: A credential the team issued or holds
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/CredentialId"
+      responses:
+        "200":
+          description: The credential.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Credential" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/credentials/{credential_id}/export:
+    get:
+      operationId: exportCredential
+      tags: [credentials]
+      summary: The credential as a file or QR payload
+      description: The compact `credential` string is also the QR payload. In `filename`, characters outside `[A-Za-z0-9._-]` of the credential ID (the `:` of `urn:uuid:`) become `_`.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/CredentialId"
+      responses:
+        "200":
+          description: The export.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CredentialExport" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/credentials/{credential_id}/revoke:
+    post:
+      operationId: revokeCredential
+      tags: [credentials]
+      summary: Revoke a credential the team issued (permanent)
+      description: Sets the credential's revocation bit on chain. Only the issuing team; no request body is needed. A bit that is already set is not written again (200), so a call that timed out can be repeated.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/CredentialId"
+      responses:
+        "200":
+          description: The credential's status after the change, read from the chain.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CredentialStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/credentials/{credential_id}/suspend:
+    post:
+      operationId: suspendCredential
+      tags: [credentials]
+      summary: Suspend a credential the team issued
+      description: Sets the credential's suspension bit on chain. Only the issuing team; no request body is needed. A bit that is already set is not written again (200), so a call that timed out can be repeated.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/CredentialId"
+      responses:
+        "200":
+          description: The credential's status after the change, read from the chain.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CredentialStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/credentials/{credential_id}/reinstate:
+    post:
+      operationId: reinstateCredential
+      tags: [credentials]
+      summary: Lift a suspension
+      description: |
+        Clears the credential's suspension bit on chain. Only the issuing
+        team; no request body is needed. A revoked credential cannot be
+        reinstated (the chain never clears a revocation bit): 409 `CONFLICT`.
+        A credential that is not suspended answers 200 without a chain write.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/CredentialId"
+      responses:
+        "200":
+          description: The credential's status after the change, read from the chain.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CredentialStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/credentials/{credential_id}/status:
+    get:
+      operationId: getCredentialStatus
+      tags: [credentials]
+      summary: Whether the credential is revoked or suspended, from the chain
+      description: |
+        409 `CONFLICT` when the credential (for example an imported one)
+        names a status list that is not on chain.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/CredentialId"
+      responses:
+        "200":
+          description: The credential's status bits.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CredentialStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/presentations:
+    post:
+      operationId: createPresentation
+      tags: [credentials]
+      summary: Present a held credential to a verifier
+      description: |
+        `holder_did` must be one of the team's DIDs and the credential's
+        subject (else 404). An SD-JWT credential is presented with a key
+        binding JWT over `nonce` and `audience`, disclosing exactly the claims
+        named in `disclose`. A VC-JWT credential is enveloped in a VP-JWT
+        carrying `nonce` and `audience`; `disclose` must then be empty (else
+        400 `VALIDATION_FAILED`).
+      security:
+        - teamApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreatePresentationRequest" }
+      responses:
+        "200":
+          description: The presentation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Presentation" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/assets:
+    post:
+      operationId: createAsset
+      tags: [assets]
+      summary: Record a new asset on chain
+      description: |
+        `creator_did` must be one of the team's DIDs (else 404); `owner_did`
+        defaults to it. Fields are checked against the chain's limits before
+        anything is submitted.
+      security:
+        - teamApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateAssetRequest" }
+      responses:
+        "201":
+          description: The asset as recorded on chain.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/assets/{asset_id}:
+    get:
+      operationId: getAsset
+      tags: [assets]
+      summary: An asset's current chain state
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/AssetId"
+      responses:
+        "200":
+          description: The asset.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/assets/{asset_id}/transfer:
+    post:
+      operationId: transferAsset
+      tags: [assets]
+      summary: Transfer an asset the team owns
+      description: |
+        The asset's current owner must be one of the team's DIDs (else 404). With
+        `expected_owner_did`, a different current owner answers 409 `CONFLICT` without a chain write.
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/AssetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TransferAssetRequest" }
+      responses:
+        "200":
+          description: The asset after the transfer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Asset" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/assets/{asset_id}/history:
+    get:
+      operationId: getAssetHistory
+      tags: [assets]
+      summary: The asset's creation and transfer events, in order
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/AssetId"
+      responses:
+        "200":
+          description: The events, passed through from the node.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AssetHistory" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/assets/{asset_id}/proof-bundle:
+    get:
+      operationId: getAssetProofBundle
+      tags: [assets]
+      summary: A self-contained proof of the asset's history
+      security:
+        - teamApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/AssetId"
+      responses:
+        "200":
+          description: The node's proof bundle, passed through unchanged.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProofBundle" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams:
+    get:
+      operationId: listTeams
+      tags: [admin]
+      summary: List teams
+      description: Every team, oldest first, with its console account's email (null for a team without one) and its number of API keys not revoked. Keys are never listed.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/IncludeArchived"
+      responses:
+        "200":
+          description: The teams.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: createTeam
+      tags: [admin]
+      summary: Create a team and its API key
+      description: The API key appears in this response only; the platform stores just its SHA-256. Team names are unique.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateTeamRequest" }
+      responses:
+        "201":
+          description: The new team and its key.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Team" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/account:
+    post:
+      operationId: createTeamAccount
+      tags: [accounts]
+      summary: Give an existing team a console account
+      description: |
+        Creates an `active` account for a team the operator made with
+        `createTeam`, with a generated temporary password that appears in this
+        response only. `contact_name` defaults to the part of the email before
+        the `@`. A team has at most one account (409 otherwise), and an email
+        belongs to at most one account (409).
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateTeamAccountRequest" }
+      responses:
+        "201":
+          description: The new account's id and email, and its temporary password.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamAccountCreated" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/login:
+    put:
+      operationId: setAdminLogin
+      tags: [admin]
+      summary: Set the operator's console sign-in
+      description: |
+        An operator's console sign-in (user ID and password) for
+        `createAdminSession`. `username` is 1 to 64 characters of
+        `A-Z a-z 0-9 . _ -` (unique among operators, case ignored); `password`
+        is 12 to 128 characters and stored only as an Argon2id hash; else 400
+        `VALIDATION_FAILED`.
+
+        - With the **admin token** it makes `username` an active **owner** with
+          this password, creating that operator when there is none by the name,
+          and ends that operator's sessions (`current_password` is ignored): the
+          setup and "forgot password" path, used by
+          `sethu-platform admin set-admin-login`. Other operators are untouched.
+        - With an **operator session** it changes the caller's own username and
+          password, and `current_password` is required: missing or wrong answers
+          400 `VALIDATION_FAILED` (not 401: the session is still valid), and a
+          wrong one counts toward the caller's sign-in lock (429 once locked).
+          A temporary password stops being one; the caller's other sessions
+          end. A username another operator has is 409 `CONFLICT`.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminLoginRequest" }
+      responses:
+        "204": { description: The admin login is set. }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/me:
+    get:
+      operationId: adminMe
+      tags: [operators]
+      summary: The signed-in operator
+      description: The operator behind the session. The admin token shows as an owner named `admin token` with no `operator_id`. Works while a temporary password is still to be changed.
+      security:
+        - adminToken: []
+      responses:
+        "200":
+          description: The operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Operator" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/operators:
+    get:
+      operationId: listOperators
+      tags: [operators]
+      summary: List operators
+      description: Every operator, oldest first. Any operator may list them; only owners change them.
+      security:
+        - adminToken: []
+      responses:
+        "200":
+          description: The operators.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OperatorList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: createOperator
+      tags: [operators]
+      summary: Add an operator (owners)
+      description: |
+        A new active operator with a temporary password, in this response only.
+        They must change it (`setAdminLogin`) before any other admin route
+        works for them (403 `PASSWORD_CHANGE_REQUIRED`). A taken username (case
+        ignored) is 409; a caller who is not an owner is 403 `OWNER_REQUIRED`.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateOperatorRequest" }
+      responses:
+        "201":
+          description: The operator and their temporary password.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OperatorWithPassword" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/operators/{operator_id}/disable:
+    post:
+      operationId: disableOperator
+      tags: [operators]
+      summary: Disable an operator (owners)
+      description: Their sessions end at once and they cannot sign in. Not on yourself, and not the last active owner (409).
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/OperatorId"
+      responses:
+        "200":
+          description: The operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Operator" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/operators/{operator_id}/enable:
+    post:
+      operationId: enableOperator
+      tags: [operators]
+      summary: Enable an operator (owners)
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/OperatorId"
+      responses:
+        "200":
+          description: The operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Operator" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/operators/{operator_id}/reset-password:
+    post:
+      operationId: resetOperatorPassword
+      tags: [operators]
+      summary: Reset an operator's password (owners)
+      description: A new temporary password, in this response only; the operator must change it at next sign-in, and their sessions end. Not on yourself (use `setAdminLogin`).
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/OperatorId"
+      responses:
+        "200":
+          description: The operator and their temporary password.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OperatorWithPassword" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/operators/{operator_id}/role:
+    put:
+      operationId: setOperatorRole
+      tags: [operators]
+      summary: Change an operator's role (owners)
+      description: Not on yourself, and the last active owner cannot be made an operator (409).
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/OperatorId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OperatorRoleRequest" }
+      responses:
+        "200":
+          description: The operator.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Operator" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/activity:
+    get:
+      operationId: listActivity
+      tags: [operators]
+      summary: What operators changed
+      description: |
+        Every successful change made on an admin route (not reads), newest
+        first: who (`actor`: the operator's username, or `admin token`), what
+        (`action`), on which record (`target`: path IDs and identifying body
+        fields such as `issuer_did`, `schema_id`, `username`; never passwords)
+        and the HTTP status. `q` matches actor, action or target. Keyset-paged.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/PageLimit"
+        - $ref: "#/components/parameters/PageAfter"
+      responses:
+        "200":
+          description: A page of the log.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ActivityPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/accounts:
+    get:
+      operationId: listAccounts
+      tags: [accounts]
+      summary: List console accounts
+      description: |
+        Oldest first. Pages by keyset: `limit` is 1 to 200 (default 50, 400
+        otherwise); `after` is the `next` of the previous page, an opaque cursor
+        (an undecodable one answers 400). `next` is null on the last page.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/IncludeArchived"
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [pending, active, rejected] }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: after
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of accounts.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccountList" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/accounts/{account_id}/approve:
+    post:
+      operationId: approveAccount
+      tags: [accounts]
+      summary: Approve a pending account
+      description: |
+        Creates the account's team (with no API key yet) and makes the account
+        `active`. 409 when the account is not pending, or when a team with the
+        requested name now exists (the account stays pending).
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: The active account, with its `team_id`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/accounts/{account_id}/reject:
+    post:
+      operationId: rejectAccount
+      tags: [accounts]
+      summary: Reject a pending account
+      description: 409 when the account is not pending. The requested team name is free again.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: The rejected account.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/accounts/{account_id}/reset-password:
+    post:
+      operationId: resetAccountPassword
+      tags: [accounts]
+      summary: Replace an account's password with a temporary one
+      description: |
+        Stores a new generated password and ends the account's sessions. The
+        temporary password appears in this response only.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: The account id and its temporary password.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TemporaryPassword" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/api-keys:
+    get:
+      operationId: adminListApiKeys
+      tags: [admin]
+      summary: Every team's API keys
+      description: |
+        Oldest first, revoked keys included; never a secret or a hash.
+        `status=pending` lists keys awaiting a decision, so a key its team
+        revoked while pending is left out of it (it stays in the unfiltered
+        list). `status=paused` lists unrevoked keys the platform paused (see
+        `resumeApiKey`). Pages by keyset as `listAccounts` does.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/IncludeArchived"
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [pending, active, rejected, paused] }
+        - name: team_id
+          in: query
+          required: false
+          schema: { type: string }
+        - $ref: "#/components/parameters/PageLimit"
+        - $ref: "#/components/parameters/PageAfter"
+      responses:
+        "200":
+          description: A page of API keys.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminApiKeyPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/api-keys/{key_id}/approve:
+    post:
+      operationId: approveApiKey
+      tags: [admin]
+      summary: Approve a pending API key
+      description: |
+        The key works from now on. 409 when the key is not pending (already
+        decided, or revoked by its team).
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/KeyId"
+      responses:
+        "200":
+          description: The key, now `active`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminApiKey" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/api-keys/{key_id}/reject:
+    post:
+      operationId: rejectApiKey
+      tags: [admin]
+      summary: Reject a pending API key
+      description: |
+        The key never works; it no longer counts toward its team's 10 keys.
+        409 when the key is not pending (already decided, or revoked by its
+        team).
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/KeyId"
+      responses:
+        "200":
+          description: The key, now `rejected`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminApiKey" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/api-keys/{key_id}/revoke:
+    post:
+      operationId: adminRevokeApiKey
+      tags: [admin]
+      summary: Revoke any team's API key
+      description: |
+        The key stops working at once, whatever its status; the team's
+        other keys are untouched. It no longer counts toward its team's 10
+        keys. 409 when the key is revoked already (by its team or the
+        operator). No request body is needed.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/KeyId"
+      responses:
+        "200":
+          description: The key, now with `revoked_at`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminApiKey" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/api-keys/{key_id}/resume:
+    post:
+      operationId: resumeApiKey
+      tags: [admin]
+      summary: Resume an API key the platform paused
+      description: |
+        The platform pauses an API key that looks like a runaway bot: one
+        rate-limited without a break for a long stretch, or one that keeps
+        creating DIDs while its team issues no credentials. A paused key gets 403
+        `KEY_PAUSED` until it is resumed here; the team's other keys keep
+        working. 409 when the key is not paused. No request body is needed.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/KeyId"
+      responses:
+        "200":
+          description: The key, no longer paused.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminApiKey" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/dids:
+    get:
+      operationId: adminListDids
+      tags: [admin]
+      summary: Every team's DIDs
+      description: |
+        Committed wallet DIDs of every team, oldest first (by the time the
+        platform stored the key); the operator's own DID is never listed.
+        Pages by keyset as `listAccounts` does. `deactivated` is read from the
+        chain's resolver for each DID of the page, so filtering by
+        `deactivated` happens within the page: a page may hold fewer than
+        `limit` items (even none) while `next` still advances.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/IncludeArchived"
+        - name: team_id
+          in: query
+          required: false
+          schema: { type: string }
+        - name: subject_type
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/SubjectType" }
+        - name: role
+          in: query
+          required: false
+          description: Only DIDs with this role; DIDs without one are left out.
+          schema: { $ref: "#/components/schemas/DidRole" }
+        - name: deactivated
+          in: query
+          required: false
+          schema: { type: boolean }
+        - $ref: "#/components/parameters/PageLimit"
+        - $ref: "#/components/parameters/PageAfter"
+      responses:
+        "200":
+          description: A page of DIDs.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminDidPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/dids/{did}/deactivate:
+    post:
+      operationId: adminDeactivateDid
+      tags: [admin]
+      summary: Deactivate any team's DID (permanent)
+      description: |
+        Commits `DidDeactivated` signed with the DID's own key from its
+        team's wallet, exactly as `deactivateDid` does for the team. The
+        operator's DID and a DID no team holds answer 404; an already
+        deactivated DID answers 409. No request body is needed.
+      security:
+        - adminToken: []
+      parameters:
+        - name: did
+          in: path
+          required: true
+          description: A `did:sethu` DID in some team's wallet.
+          schema: { $ref: "#/components/schemas/SethuDid" }
+      responses:
+        "200":
+          description: The DID, now deactivated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Did" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/schemas:
+    get:
+      operationId: adminListSchemas
+      tags: [admin]
+      summary: Every team's schemas
+      description: |
+        Schemas registered through this platform, deleted ones included,
+        oldest first, each as `getSchema` shows it plus the registering team
+        and `hidden`. Pages by keyset as `listAccounts` does; a stored schema
+        the chain does not hold (yet) is left out of its page.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/IncludeArchived"
+        - name: status
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/SchemaStatus" }
+        - $ref: "#/components/parameters/PageLimit"
+        - $ref: "#/components/parameters/PageAfter"
+      responses:
+        "200":
+          description: A page of schemas.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSchemaPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/schemas/{schema_id}/approve:
+    post:
+      operationId: approveSchema
+      tags: [admin]
+      summary: Approve a pending schema, or reinstate a revoked one
+      description: |
+        Pending, or revoked and not deleted, to `active`: issuer requests and issuing against it work from now on. Approving a revoked schema reinstates it. A deleted schema stays deleted. 409 `CONFLICT` unless it is pending or revoked, or when it is deleted.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/SchemaId"
+      responses:
+        "200":
+          description: The schema, now `active`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSchemaActionResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/schemas/{schema_id}/reject:
+    post:
+      operationId: rejectSchema
+      tags: [admin]
+      summary: Reject a pending schema
+      description: |
+        Pending to `rejected`; it can never be issued against. 409 `CONFLICT` unless it is pending.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/SchemaId"
+      responses:
+        "200":
+          description: The schema, now `rejected`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSchemaActionResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/schemas/{schema_id}/revoke:
+    post:
+      operationId: revokeSchema
+      tags: [admin]
+      summary: Revoke an active schema
+      description: |
+        Active to `revoked`: new issuer requests and issuing answer 409 `SCHEMA_NOT_APPROVED`. Platform only, with no chain change: credentials already issued stay valid and verify as before. `approveSchema` reinstates it. 409 `CONFLICT` unless it is active.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/SchemaId"
+      responses:
+        "200":
+          description: The schema, now `revoked`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSchemaActionResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/schemas/{schema_id}/delete:
+    post:
+      operationId: deleteSchema
+      tags: [admin]
+      summary: Delete a schema
+      description: |
+        Any status to `revoked` and `hidden`: it leaves the team's `listSchemas` and `listApprovedSchemas`. The record stays for audit, the operator still lists it, and `getSchema` and its document URL keep answering for verifiers of credentials already issued. Final: no action, approve included, brings it back. 409 `CONFLICT` when it is already deleted.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/SchemaId"
+      responses:
+        "200":
+          description: The schema, now `revoked` and hidden.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSchemaActionResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/credentials:
+    get:
+      operationId: adminListCredentials
+      tags: [admin]
+      summary: Credential metadata across teams
+      description: |
+        Every stored copy of a credential (the issuing team's, `issued`, and
+        the holder team's, `held`), oldest first. Metadata only: the
+        credential and its claims are never returned. `status` is read from
+        the chain's status lists for each copy of the page (`revoked` wins
+        over `suspended`), so filtering by `status` happens within the page:
+        a page may hold fewer than `limit` items while `next` still advances.
+        Pages by keyset as `listAccounts` does.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/IncludeArchived"
+        - name: team_id
+          in: query
+          required: false
+          schema: { type: string }
+        - name: status
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/AdminCredentialStatus" }
+        - $ref: "#/components/parameters/PageLimit"
+        - $ref: "#/components/parameters/PageAfter"
+      responses:
+        "200":
+          description: A page of credential metadata.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminCredentialPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/stats:
+    get:
+      operationId: adminStats
+      tags: [admin]
+      summary: Counts for the operator's dashboard
+      description: |
+        Counts from the platform's database, and from the chain: approved
+        issuer records (every issuer the chain has approved, on this platform
+        or not), revoked and suspended credentials (of those issued here) and
+        the latest block height. The chain's counts are null, and
+        `chain.status` is `unavailable`, while the chain cannot be reached;
+        the answer is still 200.
+      security:
+        - adminToken: []
+      responses:
+        "200":
+          description: The counts.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminStats" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/rotate-key:
+    post:
+      operationId: rotateTeamKey
+      tags: [admin]
+      summary: Replace a team's API key
+      description: |
+        Stores the hash of a new key in place of the old one in a single step:
+        the old key's next request answers 401 and the new key works at once.
+        The new key appears in this response only. The team's DIDs, credentials
+        and chain records are not touched. Rotation does not change whether the
+        team is disabled.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      responses:
+        "200":
+          description: The team and its new key.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamKey" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/disable:
+    post:
+      operationId: disableTeam
+      tags: [admin]
+      summary: Switch a team off
+      description: |
+        Every request with the team's key or one of its sessions then answers 401
+        `UNAUTHORIZED`, before rate limiting (it spends no token). The team's
+        sessions are ended (they stay ended if the team is enabled again), and
+        signing in to the team's account answers 403 `TEAM_DISABLED` while it is
+        disabled. The team's DIDs, credentials and chain
+        records are untouched, and what is already on chain stays verifiable.
+        Disabling a disabled team is not an error.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      responses:
+        "204": { description: The team is disabled. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/enable:
+    post:
+      operationId: enableTeam
+      tags: [admin]
+      summary: Switch a disabled team back on
+      description: The team's current key works again. Enabling an enabled team is not an error.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      responses:
+        "204": { description: The team is enabled. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/team-cards:
+    get:
+      operationId: listTeamCards
+      tags: [admin]
+      summary: One summary card per team
+      description: |
+        Per team: its leader (the console account's contact name and email),
+        the member names operators entered, and counts of its active DIDs by
+        subject type, schemas, issued credentials, active API keys and
+        approved issuer pairs (`approved_issuers` is null while the chain
+        cannot be read). Archived teams only with `include_archived=true`.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/IncludeArchived"
+      responses:
+        "200": { description: "`{cards: [...]}`, oldest team first." }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/members:
+    put:
+      operationId: setTeamMembers
+      tags: [admin]
+      summary: Set a team's member names
+      description: |
+        `{members: [name, ...]}` replaces the team's member names: at most 10,
+        each 1 to 60 characters after trimming. An empty list clears them.
+        Only operators see and edit them.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [members]
+              properties:
+                members: { type: array, maxItems: 10, items: { type: string } }
+      responses:
+        "200": { description: "`{team_id, members}`." }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/archive:
+    post:
+      operationId: archiveTeam
+      tags: [admin]
+      summary: Archive a team
+      description: |
+        Disables the team, ends its sessions, and leaves it and everything it
+        holds out of the operator's lists and dashboard counts. List routes
+        show archived teams with `include_archived=true`. Nothing is deleted.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      responses:
+        "204": { description: The team is archived. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/unarchive:
+    post:
+      operationId: unarchiveTeam
+      tags: [admin]
+      summary: Restore an archived team
+      description: The team is listed and counted again. It stays disabled until enabled.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      responses:
+        "204": { description: The team is restored. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/flag:
+    post:
+      operationId: flagTeam
+      tags: [admin]
+      summary: Warn a team
+      description: |
+        Gives the team a warning with a reason (1 to 500 characters, trimmed),
+        which the team sees in `getAccount` (`warnings`) and in its console
+        until an operator clears it. Nothing is blocked. Every warning stays in
+        the team's history (`listTeamFlags`).
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReasonRequest" }
+      responses:
+        "201":
+          description: The warning.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamFlag" }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/clear-flags:
+    post:
+      operationId: clearTeamFlags
+      tags: [admin]
+      summary: Clear a team's open warnings
+      description: The team stops seeing them; they stay in its history.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      responses:
+        "200":
+          description: How many were cleared.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [team_id, cleared]
+                additionalProperties: false
+                properties:
+                  team_id: { type: string }
+                  cleared: { type: integer, minimum: 0 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/flags:
+    get:
+      operationId: listTeamFlags
+      tags: [admin]
+      summary: A team's warnings
+      description: Every warning the team was given, newest first, cleared ones included.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      responses:
+        "200":
+          description: The warnings.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [flags]
+                additionalProperties: false
+                properties:
+                  flags:
+                    type: array
+                    items: { $ref: "#/components/schemas/TeamFlag" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/ban:
+    post:
+      operationId: banTeam
+      tags: [admin]
+      summary: Ban a team
+      description: |
+        With a reason (1 to 500 characters). The team's API keys answer 403
+        `TEAM_BANNED` with the reason, its console sessions end, and signing in
+        answers 403 `TEAM_BANNED`. Its DIDs and credentials stay on chain and
+        keep verifying. An operator bans only a team with an open warning (409
+        otherwise); an owner (or the admin token) may ban without one. Banning a
+        banned team is 409.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReasonRequest" }
+      responses:
+        "200":
+          description: The team is banned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [team_id, banned, ban_reason]
+                additionalProperties: false
+                properties:
+                  team_id: { type: string }
+                  banned: { type: boolean }
+                  ban_reason: { type: string }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/allowlist:
+    get:
+      operationId: listAllowlist
+      tags: [admin]
+      summary: The list of expected teams
+      description: Newest first. `q` matches the team name, email or note (case ignored).
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/Search"
+      responses:
+        "200":
+          description: The entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                additionalProperties: false
+                properties:
+                  entries: { type: array, items: { $ref: "#/components/schemas/AllowlistEntry" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: addAllowlist
+      tags: [admin]
+      summary: Add expected teams
+      description: |
+        Each entry has a team name, an email or both (and an optional note).
+        A sign-up whose email equals a listed email (case ignored), or whose
+        team name equals a listed name (case and extra spaces ignored), is
+        marked `allowlisted` in `listAccounts`; approval stays the operator's.
+        An entry with the same name and email as an existing one is skipped.
+        1 to 500 entries at once.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [entries]
+              additionalProperties: false
+              properties:
+                entries:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      team_name: { type: string, maxLength: 128 }
+                      email: { type: string }
+                      note: { type: string, maxLength: 200 }
+      responses:
+        "200":
+          description: How many were added and skipped, and the added entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [added, skipped, entries]
+                additionalProperties: false
+                properties:
+                  added: { type: integer, minimum: 0 }
+                  skipped: { type: integer, minimum: 0 }
+                  entries: { type: array, items: { $ref: "#/components/schemas/AllowlistEntry" } }
+        "400": { $ref: "#/components/responses/BadRequestOrValidation" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/allowlist/{entry_id}/delete:
+    post:
+      operationId: deleteAllowlistEntry
+      tags: [admin]
+      summary: Remove one expected team
+      security:
+        - adminToken: []
+      parameters:
+        - name: entry_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Removed. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/quotas:
+    get:
+      operationId: getTeamQuotas
+      tags: [admin]
+      summary: One team's quotas and use
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      responses:
+        "200":
+          description: Every quota with the team's use and limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamQuotas" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+    put:
+      operationId: setTeamQuotas
+      tags: [admin]
+      summary: Set or clear one team's quotas
+      description: |
+        Each named quota (`dids`, `active_dids`, `issuer_dids`, `schemas`,
+        `credentials`) is set to the given whole number for this team, or
+        back to the platform's value with `null`. Quotas not named are left
+        as they are. Answers every quota with the team's use and limit.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: { type: [integer, "null"], minimum: 0 }
+      responses:
+        "200":
+          description: The team's quotas now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TeamQuotas" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/teams/{team_id}/unban:
+    post:
+      operationId: unbanTeam
+      tags: [admin]
+      summary: Lift a ban (owners)
+      description: The team's keys work again and it can sign in; sessions ended by the ban stay ended. 403 `OWNER_REQUIRED` for an operator; 409 when the team is not banned.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/TeamId"
+      responses:
+        "200":
+          description: The ban is lifted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [team_id, banned]
+                additionalProperties: false
+                properties:
+                  team_id: { type: string }
+                  banned: { type: boolean }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/issuer-requests:
+    get:
+      operationId: listIssuerRequests
+      tags: [admin]
+      summary: Pending issuer requests
+      description: Every issuer record on chain with status `Requested`.
+      security:
+        - adminToken: []
+      parameters:
+        - $ref: "#/components/parameters/Search"
+        - $ref: "#/components/parameters/IncludeArchived"
+      responses:
+        "200":
+          description: The pending requests.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IssuerRequestList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/issuer-requests/approve:
+    post:
+      operationId: approveIssuerRequest
+      tags: [admin]
+      summary: Approve an issuer for a schema
+      description: Commits `IssuerApproved` signed by the operator's administrator DID. The chain decides whether the transition is allowed (e.g. there must be a request).
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IssuerDecisionRequest" }
+      responses:
+        "200":
+          description: The issuer record after the decision.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Issuer" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/issuer-requests/revoke:
+    post:
+      operationId: revokeIssuerRequest
+      tags: [admin]
+      summary: Revoke an issuer's standing for a schema
+      description: Commits `IssuerRevoked` signed by the operator's administrator DID. The chain decides whether the transition is allowed.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IssuerDecisionRequest" }
+      responses:
+        "200":
+          description: The issuer record after the decision.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Issuer" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "422": { $ref: "#/components/responses/ChainRejected" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/admin/issuer-requests/approve-all:
+    post:
+      operationId: approveAllIssuerRequests
+      tags: [admin]
+      summary: Approve every pending issuer request
+      description: |
+        Approves the pending requests one at a time and reports each result;
+        one failure does not stop the rest. No request body is needed. The
+        operation itself fails only when the pending list cannot be read.
+
+        By default only requests whose issuer DID is an active wallet DID of a
+        team on this platform are approved. Every other request is reported
+        with `approved: false` and error code `EXTERNAL_ISSUER`, and nothing is
+        written to the chain for it. With `include_external=true` they are
+        approved too. The operator's own administrator DID is not a team DID.
+      security:
+        - adminToken: []
+      parameters:
+        - name: include_external
+          in: query
+          required: false
+          description: Also approve issuers that no team on this platform holds. Default `false`.
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: One result per pending request.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApproveAllResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { $ref: "#/components/responses/ChainUnavailable" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+components:
+  securitySchemes:
+    teamApiKey:
+      type: http
+      scheme: bearer
+      description: |
+        A team API key (`sk_sethu_...`) from `createTeam`, or a team session
+        token (`ss_sethu_...`) from `createSession` whose account is approved
+        and whose team is enabled (a pending account's session answers 403
+        `ACCOUNT_PENDING`).
+    teamSession:
+      type: http
+      scheme: bearer
+      description: A team session token (`ss_sethu_...`) from `createSession`, pending accounts included. API keys are refused (403 `SESSION_REQUIRED`).
+    adminToken:
+      type: http
+      scheme: bearer
+      description: The operator's admin token (SETHU_PLATFORM_ADMIN_TOKEN), or an operator session token (`ss_sethu_...`) from `createAdminSession`.
+
+  parameters:
+    Did:
+      name: did
+      in: path
+      required: true
+      description: A `did:sethu` DID in the team's wallet.
+      schema: { $ref: "#/components/schemas/SethuDid" }
+    AnyDid:
+      name: did
+      in: path
+      required: true
+      description: A `did:sethu` or `did:key` DID.
+      schema: { type: string }
+    IssuerDid:
+      name: issuer_did
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/SethuDid" }
+    SchemaId:
+      name: schema_id
+      in: path
+      required: true
+      schema: { type: string }
+    ListId:
+      name: list_id
+      in: path
+      required: true
+      schema: { type: string }
+    CredentialId:
+      name: credential_id
+      in: path
+      required: true
+      schema: { type: string }
+    AssetId:
+      name: asset_id
+      in: path
+      required: true
+      schema: { type: string }
+    TeamId:
+      name: team_id
+      in: path
+      required: true
+      schema: { type: string }
+    AccountId:
+      name: account_id
+      in: path
+      required: true
+      schema: { type: string }
+    KeyId:
+      name: key_id
+      in: path
+      required: true
+      schema: { type: string }
+    Search:
+      name: q
+      in: query
+      required: false
+      description: Text to search for anywhere in the list's names, emails, IDs, DIDs and labels (case ignored, for A-Z); blank or absent lists everything. It searches every row, not just one page.
+      schema: { type: string }
+    IncludeArchived:
+      name: include_archived
+      in: query
+      required: false
+      description: Also list archived teams and what they hold (default false).
+      schema: { type: boolean, default: false }
+    OperatorId:
+      name: operator_id
+      in: path
+      required: true
+      schema: { type: string }
+    PageLimit:
+      name: limit
+      in: query
+      required: false
+      description: Items per page, 1 to 200 (400 otherwise).
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    PageAfter:
+      name: after
+      in: query
+      required: false
+      description: The `next` of the previous page, an opaque cursor; an undecodable one answers 400.
+      schema: { type: string }
+
+  responses:
+    BadRequest:
+      description: "`BAD_REQUEST`: the body is not JSON, misses a required field or has a field of the wrong type; or a path or query value is malformed."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    BadRequestOrValidation:
+      description: "`BAD_REQUEST` for a malformed request, `VALIDATION_FAILED` (with `errors`) when a well-formed request breaks a rule. Nothing is submitted to the chain."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: "`UNAUTHORIZED`: missing, malformed or wrong bearer credential."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: "`ACCOUNT_PENDING`, `ACCOUNT_REJECTED`, `TEAM_DISABLED` or `SESSION_REQUIRED`: the credential is valid but cannot be used here."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    IssuerNotApproved:
+      description: "`ISSUER_NOT_APPROVED`: the chain does not show the issuer approved for the schema."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: "`NOT_FOUND`: no such record, or it belongs to another team."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    AdminLoginNotSet:
+      description: "`ADMIN_LOGIN_NOT_SET`: no admin login is set yet; the message names the CLI command that sets one."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: "`CONFLICT`: the record is in a state that does not allow this (already exists, already deactivated, revoked)."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    SchemaNotApproved:
+      description: "`SCHEMA_NOT_APPROVED`: the schema is not `active` (pending, rejected, revoked or deleted by the operator)."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    StatusListFull:
+      description: "`SCHEMA_NOT_APPROVED`: the schema is not `active` (pending, rejected, revoked or deleted by the operator). `STATUS_LIST_FULL`: the issuer's status list for this schema has no free index. `CONFLICT` for issuance: the issuer DID is deactivated, its first key on chain is not the key the platform holds, or the derived status list ID and all eight of its suffixed fallbacks are held on chain by another issuer, schema or purpose."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: "`RATE_LIMITED`: the team or client address is over its request budget."
+      headers:
+        Retry-After:
+          description: Whole seconds to wait before retrying, at least 1.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    PayloadTooLarge:
+      description: "`PAYLOAD_TOO_LARGE`: the request body exceeds 256 KiB."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ChainRejected:
+      description: "`CHAIN_REJECTED`: the chain refused the event; `chain_code` and `chain_log` carry its result."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ChainUnavailable:
+      description: "`CHAIN_UNAVAILABLE`: the node or CometBFT RPC could not be reached or did not answer in 10 seconds."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Internal:
+      description: "`INTERNAL`: an unexpected failure inside the platform."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error: { $ref: "#/components/schemas/ErrorDetail" }
+
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code: { $ref: "#/components/schemas/ErrorCode" }
+        message: { type: string }
+        chain_code:
+          type: integer
+          description: "`CHAIN_REJECTED` only: the chain's result code (see the chain's docs/abci.md)."
+        chain_log:
+          type: string
+          description: "`CHAIN_REJECTED` only: the chain's log for the rejection."
+        errors:
+          type: array
+          items: { type: string }
+          description: "`VALIDATION_FAILED` only: each problem found."
+        did:
+          type: string
+          description: "`createDid` with `CHAIN_UNAVAILABLE` or `INTERNAL` after the key was stored only: the new DID, whose commit is unknown. Check it with `getDid`."
+
+    ErrorCode:
+      type: string
+      description: |
+        - `UNAUTHORIZED` (401)
+        - `NOT_FOUND` (404)
+        - `BAD_REQUEST` (400)
+        - `VALIDATION_FAILED` (400)
+        - `ISSUER_NOT_APPROVED` (403)
+        - `ACCOUNT_PENDING` (403): the console account is awaiting approval.
+        - `ACCOUNT_REJECTED` (403): the console account was rejected.
+        - `TEAM_DISABLED` (403): the account's team is disabled.
+        - `SESSION_REQUIRED` (403): the operation needs a console session, not an API key.
+        - `PASSWORD_CHANGE_REQUIRED` (403): the operator must change their temporary password first.
+        - `OWNER_REQUIRED` (403): only an owner can manage operators or lift a ban.
+        - `TEAM_BANNED` (403): the team was banned by the operators; the message gives their reason.
+        - `EMAIL_UNVERIFIED` (403): the sign-up's email is not verified yet (`verifySignup`).
+        - `INVALID_CODE` (400): an emailed code is wrong, used or expired.
+        - `QUOTA_EXCEEDED` (403): the team used a lifetime quota (`quota` names it: `dids`, `active_dids`, `issuer_dids`, `schemas`, `credentials`), or registration is full (`teams`). Waiting does not help; `getAccount` shows the team's quotas.
+        - `CONFLICT` (409)
+        - `TOO_MANY_KEYS` (409): the team already has the most active API keys.
+        - `ADMIN_LOGIN_NOT_SET` (409): operator sign-in before any admin login is set.
+        - `STATUS_LIST_FULL` (409)
+        - `SCHEMA_NOT_APPROVED` (409): the schema is not `active`; the operator approves schemas.
+        - `PAYLOAD_TOO_LARGE` (413): the body is larger than the route accepts.
+        - `SCHEMA_NOT_ALLOWED` (422): the team's JSON Schema uses a feature the platform refuses (a non-local `$ref`, `$dynamicRef`, a look-around pattern, a very large or deep schema).
+        - `MALFORMED_JSON` (400): the body is not strict JSON (too deep or too large in places, a duplicate key, a byte-order mark).
+        - `UNSUPPORTED_MEDIA_TYPE` (415): the body was not sent as `application/json`.
+        - `RATE_LIMITED` (429)
+        - `CHAIN_REJECTED` (422)
+        - `CHAIN_UNAVAILABLE` (502)
+        - `INTERNAL` (500)
+        - `METHOD_NOT_ALLOWED` (405): the path exists, the method does not.
+        - `EXTERNAL_ISSUER`: only inside an `approveAllIssuerRequests` result, never as an HTTP status: the issuer is not a wallet DID of a team on this platform.
+      enum:
+        - UNAUTHORIZED
+        - NOT_FOUND
+        - BAD_REQUEST
+        - VALIDATION_FAILED
+        - ISSUER_NOT_APPROVED
+        - ACCOUNT_PENDING
+        - ACCOUNT_REJECTED
+        - TEAM_DISABLED
+        - SESSION_REQUIRED
+        - PASSWORD_CHANGE_REQUIRED
+        - OWNER_REQUIRED
+        - TEAM_BANNED
+        - EMAIL_UNVERIFIED
+        - INVALID_CODE
+        - QUOTA_EXCEEDED
+        - CONFLICT
+        - TOO_MANY_KEYS
+        - ADMIN_LOGIN_NOT_SET
+        - STATUS_LIST_FULL
+        - SCHEMA_NOT_APPROVED
+        - PAYLOAD_TOO_LARGE
+        - MALFORMED_JSON
+        - SCHEMA_NOT_ALLOWED
+        - UNSUPPORTED_MEDIA_TYPE
+        - RATE_LIMITED
+        - CHAIN_REJECTED
+        - CHAIN_UNAVAILABLE
+        - INTERNAL
+        - METHOD_NOT_ALLOWED
+        - EXTERNAL_ISSUER
+
+    EmailOnly:
+      type: object
+      required: [email]
+      additionalProperties: false
+      properties:
+        email: { type: string }
+
+    Health:
+      type: object
+      required: [status]
+      additionalProperties: false
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+
+    SethuDid:
+      type: string
+      pattern: "^did:sethu:[0-9a-f]{32}$"
+      examples: ["did:sethu:34750f98bd59fcfc946da45aaabe933b"]
+
+    HashHex:
+      type: string
+      pattern: "^0x[0-9a-f]{64}$"
+      description: "`0x` + lowercase hex SHA-256."
+
+    TimestampMillis:
+      type: integer
+      minimum: 0
+      description: Unix time in milliseconds.
+
+    SubjectType:
+      type: string
+      enum: [Human, Organization, NonHuman]
+
+    DidLabel:
+      type: string
+      maxLength: 20
+      description: The team's own name for the DID; trimmed, and blank means none. Kept on the platform, never on chain.
+
+    CreateDidRequest:
+      type: object
+      required: [subject_type]
+      additionalProperties: false
+      properties:
+        subject_type: { $ref: "#/components/schemas/SubjectType" }
+        label: { $ref: "#/components/schemas/DidLabel" }
+        role: { $ref: "#/components/schemas/DidRole" }
+
+    DidRole:
+      type: string
+      enum: [issuer, holder, verifier]
+      description: What the team uses the DID for. Kept on the platform, never on chain; it grants nothing.
+
+    SetDidRoleRequest:
+      type: object
+      required: [role]
+      additionalProperties: false
+      properties:
+        role:
+          oneOf:
+            - $ref: "#/components/schemas/DidRole"
+            - type: "null"
+
+    SetDidLabelRequest:
+      type: object
+      required: [label]
+      additionalProperties: false
+      properties:
+        label:
+          oneOf:
+            - $ref: "#/components/schemas/DidLabel"
+            - type: "null"
+
+    Did:
+      type: object
+      required: [did, subject_type, label, role, deactivated, document]
+      additionalProperties: false
+      properties:
+        did: { $ref: "#/components/schemas/SethuDid" }
+        subject_type: { $ref: "#/components/schemas/SubjectType" }
+        label: { type: [string, "null"], maxLength: 20 }
+        role:
+          oneOf: [{ $ref: "#/components/schemas/DidRole" }, { type: "null" }]
+          description: Null when the team has not set one (every DID created before roles existed).
+        deactivated: { type: boolean }
+        document: { $ref: "#/components/schemas/DidDocument" }
+
+    DidList:
+      type: object
+      required: [dids]
+      additionalProperties: false
+      properties:
+        dids:
+          type: array
+          items: { $ref: "#/components/schemas/Did" }
+
+    DidDocument:
+      type: object
+      description: A W3C DID document (`id`, `verificationMethod` with `JsonWebKey` Ed25519 keys, `authentication`, `assertionMethod`, and `service` when there are services).
+      required: [id]
+      properties:
+        id: { type: string }
+      additionalProperties: true
+
+    DidResolution:
+      type: object
+      description: A W3C DID resolution result.
+      required: [didDocument, didDocumentMetadata, didResolutionMetadata]
+      properties:
+        "@context": {}
+        didDocument: { $ref: "#/components/schemas/DidDocument" }
+        didDocumentMetadata:
+          type: object
+          properties:
+            created: { type: string }
+            updated: { type: string }
+            deactivated: { type: boolean }
+            versionId: { type: string }
+          additionalProperties: true
+        didResolutionMetadata:
+          type: object
+          additionalProperties: true
+      additionalProperties: true
+
+    ServiceEndpoint:
+      type: object
+      required: [service_id, service_type, endpoint]
+      additionalProperties: false
+      properties:
+        service_id:
+          type: string
+          pattern: "^[A-Za-z0-9._-]{1,128}$"
+        service_type: { type: string, minLength: 1 }
+        endpoint: { type: string, minLength: 1 }
+
+    UpdateServicesRequest:
+      type: object
+      required: [services]
+      additionalProperties: false
+      properties:
+        services:
+          type: array
+          maxItems: 8
+          description: The complete new set; service IDs must be unique. An empty list removes every service.
+          items: { $ref: "#/components/schemas/ServiceEndpoint" }
+
+    RegisterSchemaRequest:
+      type: object
+      required: [schema_id, name, version, credential_type, author_did, json_schema, disclosable]
+      additionalProperties: false
+      properties:
+        schema_id: { type: string, minLength: 1 }
+        name: { type: string, minLength: 1 }
+        version: { type: string, minLength: 1 }
+        credential_type:
+          type: string
+          minLength: 1
+          description: The credential's `type` after `VerifiableCredential`.
+        author_did: { $ref: "#/components/schemas/SethuDid" }
+        json_schema:
+          type: object
+          description: 'A JSON Schema with `"$schema": "https://json-schema.org/draft/2020-12/schema"` and `"type": "object"`, describing `credentialSubject`.'
+          additionalProperties: true
+        disclosable:
+          type: array
+          items: { type: string }
+          description: Top-level properties of `json_schema` that may be disclosed selectively; empty for a plain VC-JWT schema.
+
+    Schema:
+      type: object
+      required: [schema_id, author_did, name, version, schema_hash, schema_uri, created_event_hash, created_at, document_url]
+      additionalProperties: false
+      properties:
+        schema_id: { type: string }
+        author_did: { $ref: "#/components/schemas/SethuDid" }
+        name: { type: string }
+        version: { type: string }
+        schema_hash: { $ref: "#/components/schemas/HashHex" }
+        schema_uri: { type: string, description: As recorded on chain. }
+        created_event_hash: { $ref: "#/components/schemas/HashHex" }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        document_url: { type: string, description: Where the schema document is served (the chain's `schema_uri`). }
+        status: { $ref: "#/components/schemas/SchemaStatus" }
+        credential_type: { type: string, description: From the stored document; absent if this platform does not store it. }
+        disclosable:
+          type: array
+          items: { type: string }
+          description: From the stored document; absent if this platform does not store it.
+
+    SchemaStatus:
+      type: string
+      enum: [pending, active, rejected, revoked]
+      description: |
+        The operator's decision, kept by this platform only (the chain has no
+        schema status); absent for a schema this platform does not store.
+        New schemas are `pending`; only `active` ones can be issued against.
+        Revoking stops new issuing; credentials already issued stay valid.
+
+    SchemaList:
+      type: object
+      required: [schemas]
+      additionalProperties: false
+      properties:
+        schemas:
+          type: array
+          items: { $ref: "#/components/schemas/Schema" }
+
+    ApprovedSchema:
+      type: object
+      description: A `Schema` (always `active`) with the name of the team that registered it.
+      required: [schema_id, author_did, name, version, schema_hash, schema_uri, created_event_hash, created_at, document_url, status, team_name]
+      additionalProperties: false
+      properties:
+        schema_id: { type: string }
+        author_did: { $ref: "#/components/schemas/SethuDid" }
+        name: { type: string }
+        version: { type: string }
+        schema_hash: { $ref: "#/components/schemas/HashHex" }
+        schema_uri: { type: string, description: As recorded on chain. }
+        created_event_hash: { $ref: "#/components/schemas/HashHex" }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        document_url: { type: string, description: Where the schema document is served (the chain's `schema_uri`). }
+        status: { $ref: "#/components/schemas/SchemaStatus" }
+        credential_type: { type: string, description: From the stored document; absent if it does not match the chain's hash. }
+        disclosable:
+          type: array
+          items: { type: string }
+          description: From the stored document; absent if it does not match the chain's hash.
+        team_name: { type: string }
+
+    ApprovedSchemaList:
+      type: object
+      required: [schemas]
+      additionalProperties: false
+      properties:
+        schemas:
+          type: array
+          items: { $ref: "#/components/schemas/ApprovedSchema" }
+
+    SchemaDocument:
+      type: object
+      description: The JSON Schema as registered, with `x-sethu-disclosable` and `x-sethu-credential-type`.
+      required: ["$schema", type, x-sethu-disclosable, x-sethu-credential-type]
+      properties:
+        "$schema": { type: string, const: "https://json-schema.org/draft/2020-12/schema" }
+        type: { type: string, const: object }
+        x-sethu-disclosable:
+          type: array
+          items: { type: string }
+        x-sethu-credential-type: { type: string }
+      additionalProperties: true
+
+    IssuerRequestBody:
+      type: object
+      required: [issuer_did, schema_id]
+      additionalProperties: false
+      properties:
+        issuer_did: { $ref: "#/components/schemas/SethuDid" }
+        schema_id: { type: string }
+
+    IssuerDecisionRequest:
+      type: object
+      required: [issuer_did, schema_id]
+      additionalProperties: false
+      properties:
+        issuer_did: { $ref: "#/components/schemas/SethuDid" }
+        schema_id: { type: string }
+
+    IssuerStatus:
+      type: string
+      enum: [Requested, Approved, Revoked]
+
+    Issuer:
+      type: object
+      description: The chain's issuer record.
+      required: [issuer_did, schema_id, status, decided_by, latest_event_hash, requested_at, updated_at]
+      additionalProperties: false
+      properties:
+        issuer_did: { $ref: "#/components/schemas/SethuDid" }
+        schema_id: { type: string }
+        status: { $ref: "#/components/schemas/IssuerStatus" }
+        decided_by:
+          oneOf:
+            - $ref: "#/components/schemas/SethuDid"
+            - type: "null"
+          description: The administrator DID of the latest decision; null while requested.
+        latest_event_hash: { $ref: "#/components/schemas/HashHex" }
+        requested_at: { $ref: "#/components/schemas/TimestampMillis" }
+        updated_at: { $ref: "#/components/schemas/TimestampMillis" }
+
+    IssuerRequestList:
+      type: object
+      required: [requests]
+      additionalProperties: false
+      properties:
+        requests:
+          type: array
+          items: { $ref: "#/components/schemas/Issuer" }
+
+    ApproveAllResult:
+      type: object
+      required: [results]
+      additionalProperties: false
+      properties:
+        results:
+          type: array
+          items: { $ref: "#/components/schemas/ApprovalResult" }
+
+    ApprovalResult:
+      type: object
+      required: [issuer_did, schema_id, approved]
+      additionalProperties: false
+      properties:
+        issuer_did: { $ref: "#/components/schemas/SethuDid" }
+        schema_id: { type: string }
+        approved: { type: boolean }
+        issuer:
+          $ref: "#/components/schemas/Issuer"
+          description: When approved, the record after the decision.
+        error:
+          $ref: "#/components/schemas/ErrorDetail"
+          description: When not approved, why.
+
+    CredentialFormat:
+      type: string
+      enum: ["vc+jwt", "vc+sd-jwt"]
+
+    CredentialRole:
+      type: string
+      enum: [issued, held]
+
+    IssueCredentialRequest:
+      type: object
+      required: [issuer_did, schema_id, holder_did, claims]
+      additionalProperties: false
+      properties:
+        issuer_did: { $ref: "#/components/schemas/SethuDid" }
+        schema_id: { type: string }
+        holder_did:
+          type: string
+          description: A `did:sethu` or `did:key` DID; becomes `credentialSubject.id`.
+        claims:
+          type: object
+          description: The `credentialSubject` properties other than `id`.
+          additionalProperties: true
+        valid_until:
+          type: string
+          format: date-time
+          description: RFC 3339; becomes `validUntil`. No expiry when absent.
+
+    StatusEntry:
+      type: object
+      required: [list_id, index]
+      additionalProperties: false
+      properties:
+        list_id: { type: string }
+        index: { type: integer, minimum: 0, maximum: 131071 }
+
+    CredentialStatusEntries:
+      type: object
+      required: [revocation, suspension]
+      additionalProperties: false
+      properties:
+        revocation:
+          oneOf:
+            - $ref: "#/components/schemas/StatusEntry"
+            - type: "null"
+        suspension:
+          oneOf:
+            - $ref: "#/components/schemas/StatusEntry"
+            - type: "null"
+
+    Credential:
+      type: object
+      description: A credential stored for the team. Status entries are null only for an imported credential that has none.
+      required: [credential_id, format, issuer_did, holder_did, schema_id, credential, status, created_at]
+      additionalProperties: false
+      properties:
+        credential_id:
+          type: string
+          description: The credential's `id` (a `urn:uuid:` URI).
+        format: { $ref: "#/components/schemas/CredentialFormat" }
+        issuer_did: { type: string }
+        holder_did: { type: string }
+        schema_id: { type: string }
+        credential:
+          type: string
+          description: The compact VC-JWT, or the SD-JWT with every disclosure (`<jws>~<d1>~...~`).
+        status: { $ref: "#/components/schemas/CredentialStatusEntries" }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+
+    CredentialList:
+      type: object
+      required: [credentials]
+      additionalProperties: false
+      properties:
+        credentials:
+          type: array
+          items: { $ref: "#/components/schemas/Credential" }
+
+    CredentialExport:
+      type: object
+      required: [media_type, filename, credential]
+      additionalProperties: false
+      properties:
+        media_type: { type: string, enum: ["application/vc+jwt", "application/vc+sd-jwt"] }
+        filename:
+          type: string
+          description: "`<credential_id>.jwt` or `<credential_id>.sd-jwt`."
+        credential: { type: string }
+
+    ImportCredentialRequest:
+      type: object
+      required: [credential]
+      additionalProperties: false
+      properties:
+        credential:
+          type: string
+          description: A compact VC-JWT or SD-JWT.
+
+    CredentialStatus:
+      type: object
+      required: [revoked, suspended]
+      additionalProperties: false
+      properties:
+        revoked: { type: boolean }
+        suspended: { type: boolean }
+
+    CreatePresentationRequest:
+      type: object
+      required: [credential_id, holder_did, disclose, nonce, audience]
+      additionalProperties: false
+      properties:
+        credential_id: { type: string }
+        holder_did: { type: string }
+        disclose:
+          type: array
+          items: { type: string }
+          description: Names of disclosable claims to reveal (SD-JWT); must be empty for a VC-JWT.
+        nonce: { type: string, maxLength: 512, minLength: 1, description: The verifier's challenge. }
+        audience: { type: string, maxLength: 512, minLength: 1, description: The verifier's identifier. }
+
+    Presentation:
+      type: object
+      required: [format, presentation]
+      additionalProperties: false
+      properties:
+        format:
+          type: string
+          enum: ["vc+sd-jwt", "vp+jwt"]
+          description: "`vc+sd-jwt`: an SD-JWT with a key binding JWT; `vp+jwt`: a VP-JWT enveloping the VC-JWT."
+        presentation: { type: string }
+
+    VerifyRequest:
+      type: object
+      required: [credential]
+      additionalProperties: false
+      properties:
+        credential:
+          type: string
+          description: A VC-JWT, SD-JWT (optionally with key binding) or VP-JWT.
+        nonce:
+          type: string
+          maxLength: 512
+          description: When given, the presentation's nonce must equal it (checked by `holder_binding`).
+        audience:
+          type: string
+          maxLength: 512
+          description: When given, the presentation's audience must equal it (checked by `holder_binding`).
+
+    VerificationReport:
+      type: object
+      description: |
+        Exactly as the Sethu verifier serialises it. `checks` lists, in order:
+        `format`, `signature`, `issuer_did_active`, `issuer_approved`,
+        `schema_match`, `validity_period`, `revocation_status`,
+        `suspension_status`, then `holder_binding` for a presentation or when
+        a nonce or audience is asked for. When `format` fails it is the only
+        check. `valid` is true only when every check passed.
+      required: [valid, format, issuer, holder, schema_id, credential_id, claims, checks]
+      additionalProperties: false
+      properties:
+        valid: { type: boolean }
+        format:
+          type: ["string", "null"]
+          enum: ["vc+jwt", "vc+sd-jwt", "vp+jwt", null]
+        issuer: { type: ["string", "null"] }
+        holder: { type: ["string", "null"] }
+        schema_id: { type: ["string", "null"] }
+        credential_id: { type: ["string", "null"] }
+        claims:
+          type: ["object", "null"]
+          description: "`credentialSubject` as verified (only disclosed claims for an SD-JWT); null when it could not be established."
+          additionalProperties: true
+        checks:
+          type: array
+          items: { $ref: "#/components/schemas/Check" }
+
+    Check:
+      type: object
+      required: [name, passed, detail]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          enum:
+            - format
+            - signature
+            - issuer_did_active
+            - issuer_approved
+            - schema_match
+            - validity_period
+            - revocation_status
+            - suspension_status
+            - holder_binding
+        passed: { type: boolean }
+        detail:
+          type: string
+          description: Free-form; not part of the contract.
+
+    CreateAssetRequest:
+      type: object
+      required: [asset_id, creator_did, metadata_hash, media_hash]
+      additionalProperties: false
+      properties:
+        asset_id: { type: string, minLength: 1 }
+        creator_did: { $ref: "#/components/schemas/SethuDid" }
+        owner_did:
+          $ref: "#/components/schemas/SethuDid"
+          description: The initial owner; the creator when absent.
+        metadata_hash: { $ref: "#/components/schemas/HashHex" }
+        media_hash: { $ref: "#/components/schemas/HashHex" }
+        metadata_uri: { type: string }
+        media_uri: { type: string }
+
+    TransferAssetRequest:
+      type: object
+      required: [new_owner_did]
+      additionalProperties: false
+      properties:
+        new_owner_did: { $ref: "#/components/schemas/SethuDid" }
+        expected_owner_did:
+          $ref: "#/components/schemas/SethuDid"
+          description: When present, the transfer happens only if this DID is still the asset's owner; otherwise 409 `CONFLICT` and nothing is written.
+
+    Asset:
+      type: object
+      description: The chain's asset record.
+      required: [asset_id, creator_id, current_owner_id, creation_event_hash, latest_event_hash, metadata_hash, media_hash, metadata_uri, media_uri, created_at, updated_at]
+      additionalProperties: false
+      properties:
+        asset_id: { type: string }
+        creator_id: { $ref: "#/components/schemas/SethuDid" }
+        current_owner_id: { $ref: "#/components/schemas/SethuDid" }
+        creation_event_hash: { $ref: "#/components/schemas/HashHex" }
+        latest_event_hash: { $ref: "#/components/schemas/HashHex" }
+        metadata_hash: { $ref: "#/components/schemas/HashHex" }
+        media_hash: { $ref: "#/components/schemas/HashHex" }
+        metadata_uri: { type: ["string", "null"] }
+        media_uri: { type: ["string", "null"] }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        updated_at: { $ref: "#/components/schemas/TimestampMillis" }
+
+    AssetHistory:
+      type: object
+      required: [events]
+      additionalProperties: false
+      properties:
+        events:
+          type: array
+          items: { $ref: "#/components/schemas/StoredEvent" }
+
+    StoredEvent:
+      type: object
+      required: [event_hash, status, event]
+      properties:
+        event_hash: { $ref: "#/components/schemas/HashHex" }
+        status: { type: string }
+        event:
+          type: object
+          description: The signed ProofEvent (see the chain's docs/event-schema.md).
+          additionalProperties: true
+      additionalProperties: true
+
+    ProofBundle:
+      type: object
+      description: The node's proof bundle for the asset, unchanged (see the chain's docs/node-api.md).
+      additionalProperties: true
+
+    CreateTeamRequest:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+
+    TeamKey:
+      type: object
+      required: [team_id, api_key]
+      additionalProperties: false
+      properties:
+        team_id: { type: string }
+        api_key:
+          type: string
+          pattern: "^sk_sethu_[A-Za-z0-9_-]{43}$"
+          description: Shown once; store it securely.
+
+    SignupRequest:
+      type: object
+      required: [email, password, team_name, contact_name]
+      additionalProperties: false
+      properties:
+        email: { type: string, maxLength: 254, description: Trimmed and lowercased; one `@` with text on both sides. }
+        password: { type: string, minLength: 12, maxLength: 128, description: Counted in Unicode characters. }
+        team_name: { type: string, minLength: 1, maxLength: 128 }
+        contact_name: { type: string, minLength: 1, maxLength: 100 }
+
+    Account:
+      type: object
+      required: [account_id, email, team_id, team_name, contact_name, status, created_at, decided_at]
+      additionalProperties: false
+      properties:
+        account_id: { type: string }
+        email: { type: string }
+        team_id: { type: [string, "null"], description: Set once the account is approved. }
+        team_name: { type: string, description: The team the account asked for, or owns. }
+        contact_name: { type: string }
+        status: { type: string, enum: [pending, active, rejected] }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        decided_at: { oneOf: [{ $ref: "#/components/schemas/TimestampMillis" }, { type: "null" }] }
+        allowlisted:
+          type: boolean
+          description: "`listAccounts` only: the sign-up matches the organisers' list of expected teams."
+        allowlist_match:
+          type: [string, "null"]
+          enum: [email, team_name, both, null]
+          description: "`listAccounts` only: what matched."
+        quotas:
+          type: array
+          description: "`getAccount` only: the team's lifetime quotas and what it has used; `limit` is null when there is none."
+          items:
+            type: object
+            required: [quota, used, limit]
+            additionalProperties: false
+            properties:
+              quota: { type: string, enum: [dids, active_dids, issuer_dids, schemas, credentials] }
+              used: { type: integer, minimum: 0 }
+              limit: { type: [integer, "null"], minimum: 1 }
+        warnings:
+          type: array
+          description: "`getAccount` only: the operators' open warnings to the team, newest first."
+          items:
+            type: object
+            required: [reason, created_at]
+            additionalProperties: false
+            properties:
+              reason: { type: string }
+              created_at: { $ref: "#/components/schemas/TimestampMillis" }
+
+    SessionRequest:
+      type: object
+      required: [email, password]
+      additionalProperties: false
+      properties:
+        email: { type: string }
+        password: { type: string }
+
+    TeamSession:
+      type: object
+      required: [token, kind, expires_at, account]
+      additionalProperties: false
+      properties:
+        token: { type: string, description: "`ss_sethu_` + 43 base64url characters; shown once." }
+        kind: { type: string, enum: [team] }
+        expires_at: { $ref: "#/components/schemas/TimestampMillis" }
+        account: { $ref: "#/components/schemas/Account" }
+
+    AdminSessionRequest:
+      type: object
+      required: [username, password]
+      additionalProperties: false
+      properties:
+        username: { type: string }
+        password: { type: string }
+
+    AdminLoginRequest:
+      type: object
+      required: [username, password]
+      additionalProperties: false
+      properties:
+        username: { type: string, minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9._-]+$" }
+        password: { type: string, minLength: 12, maxLength: 128 }
+        current_password:
+          type: string
+          description: Required with an operator session; ignored with the admin token.
+
+    AdminSession:
+      type: object
+      required: [token, kind, expires_at, operator]
+      additionalProperties: false
+      properties:
+        token: { type: string, description: "`ss_sethu_` + 43 base64url characters; shown once." }
+        kind: { type: string, enum: [admin] }
+        expires_at: { $ref: "#/components/schemas/TimestampMillis" }
+        operator: { $ref: "#/components/schemas/Operator" }
+
+    Operator:
+      type: object
+      required: [operator_id, username, role, status, must_change_password]
+      properties:
+        operator_id: { type: [string, "null"], description: Null for the admin token. }
+        username: { type: string }
+        role:
+          type: string
+          enum: [owner, operator]
+          description: Owners also add, disable, enable, reset and change the role of operators.
+        status: { type: string, enum: [active, disabled] }
+        must_change_password: { type: boolean, description: "True until a temporary password is changed; until then only `adminMe` and `setAdminLogin` work." }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        updated_at: { $ref: "#/components/schemas/TimestampMillis" }
+
+    OperatorList:
+      type: object
+      required: [operators]
+      additionalProperties: false
+      properties:
+        operators:
+          type: array
+          items: { $ref: "#/components/schemas/Operator" }
+
+    CreateOperatorRequest:
+      type: object
+      required: [username, role]
+      additionalProperties: false
+      properties:
+        username: { type: string, minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9._-]+$" }
+        role: { type: string, enum: [owner, operator] }
+
+    OperatorRoleRequest:
+      type: object
+      required: [role]
+      additionalProperties: false
+      properties:
+        role: { type: string, enum: [owner, operator] }
+
+    OperatorWithPassword:
+      type: object
+      required: [operator, temporary_password]
+      additionalProperties: false
+      properties:
+        operator: { $ref: "#/components/schemas/Operator" }
+        temporary_password: { type: string, description: Shown once. }
+
+    ActivityEntry:
+      type: object
+      required: [activity_id, at, operator_id, actor, action, target, status]
+      additionalProperties: false
+      properties:
+        activity_id: { type: integer }
+        at: { $ref: "#/components/schemas/TimestampMillis" }
+        operator_id: { type: [string, "null"] }
+        actor: { type: string }
+        action: { type: string, examples: ["approved API key"] }
+        target: { type: string, examples: ["key_id=key_0f3a…"] }
+        status: { type: integer }
+
+    ActivityPage:
+      type: object
+      required: [items, next]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ActivityEntry" }
+        next: { type: [string, "null"] }
+
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, new_password]
+      additionalProperties: false
+      properties:
+        current_password: { type: string }
+        new_password: { type: string, minLength: 12, maxLength: 128 }
+
+    ApiKeyStatus:
+      type: string
+      enum: [pending, active, rejected]
+      description: A team-created key is `pending` until the operator approves (`active`) or rejects it; keys the operator creates are `active` at once.
+
+    ApiKey:
+      type: object
+      required: [key_id, label, status, created_at, revoked_at, last_used_at, paused_at, pause_reason]
+      additionalProperties: false
+      properties:
+        key_id: { type: string }
+        label: { type: string }
+        status: { $ref: "#/components/schemas/ApiKeyStatus" }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        revoked_at: { oneOf: [{ $ref: "#/components/schemas/TimestampMillis" }, { type: "null" }] }
+        last_used_at: { oneOf: [{ $ref: "#/components/schemas/TimestampMillis" }, { type: "null" }] }
+        paused_at: { oneOf: [{ $ref: "#/components/schemas/TimestampMillis" }, { type: "null" }] }
+        pause_reason:
+          type: [string, "null"]
+          description: Why the platform paused the key (403 `KEY_PAUSED` until an operator resumes it).
+
+    ApiKeyList:
+      type: object
+      required: [keys]
+      additionalProperties: false
+      properties:
+        keys:
+          type: array
+          items: { $ref: "#/components/schemas/ApiKey" }
+
+    CreateApiKeyRequest:
+      type: object
+      required: [label]
+      additionalProperties: false
+      properties:
+        label: { type: string, minLength: 1, maxLength: 20 }
+
+    CreatedApiKey:
+      type: object
+      required: [key_id, label, created_at, api_key]
+      additionalProperties: false
+      properties:
+        key_id: { type: string }
+        label: { type: string }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        api_key: { type: string, description: "`sk_sethu_` + 43 base64url characters; shown once." }
+
+    AccountList:
+      type: object
+      required: [items, next]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Account" }
+        next: { type: [string, "null"], description: Pass as `after` for the next page; null on the last page. }
+
+    TemporaryPassword:
+      type: object
+      required: [account_id, temporary_password]
+      additionalProperties: false
+      properties:
+        account_id: { type: string }
+        temporary_password: { type: string, description: 20 characters; shown once. }
+
+    CreateTeamAccountRequest:
+      type: object
+      required: [email]
+      additionalProperties: false
+      properties:
+        email: { type: string, maxLength: 254 }
+        contact_name: { type: string, minLength: 1, maxLength: 100 }
+
+    TeamAccountCreated:
+      type: object
+      required: [account_id, email, temporary_password]
+      additionalProperties: false
+      properties:
+        account_id: { type: string }
+        email: { type: string }
+        temporary_password: { type: string, description: 20 characters; shown once. }
+
+    TeamSummary:
+      type: object
+      required: [team_id, name, created_at, disabled, account_email, active_keys]
+      additionalProperties: false
+      properties:
+        team_id: { type: string }
+        name: { type: string }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        disabled: { type: boolean, description: "True while every request with the team's key answers 401." }
+        account_email: { type: [string, "null"], description: "The team's console account; null for a team without one." }
+        active_keys: { type: integer, minimum: 0, description: "API keys neither revoked nor rejected (pending ones included, as they count toward the 10)." }
+        banned: { type: boolean }
+        banned_at: { oneOf: [{ $ref: "#/components/schemas/TimestampMillis" }, { type: "null" }] }
+        ban_reason: { type: [string, "null"] }
+        flags_active: { type: integer, minimum: 0, description: Warnings not cleared. }
+        flags_total: { type: integer, minimum: 0, description: Every warning the team was given. }
+
+    TeamFlag:
+      type: object
+      required: [flag_id, team_id, reason, flagged_by, created_at, cleared_at, cleared_by]
+      additionalProperties: false
+      properties:
+        flag_id: { type: integer }
+        team_id: { type: string }
+        reason: { type: string }
+        flagged_by: { type: string, description: "The operator's username, or `admin token`." }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        cleared_at: { oneOf: [{ $ref: "#/components/schemas/TimestampMillis" }, { type: "null" }] }
+        cleared_by: { type: [string, "null"] }
+
+    ReasonRequest:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500 }
+
+    TeamList:
+      type: object
+      required: [teams]
+      additionalProperties: false
+      properties:
+        teams:
+          type: array
+          items: { $ref: "#/components/schemas/TeamSummary" }
+
+    Team:
+      type: object
+      required: [team_id, name, api_key]
+      additionalProperties: false
+      properties:
+        team_id: { type: string }
+        name: { type: string }
+        api_key:
+          type: string
+          pattern: "^sk_sethu_[A-Za-z0-9_-]{43}$"
+          description: Shown once; store it securely.
+
+    AdminDid:
+      type: object
+      required: [did, team_id, team_name, subject_type, label, role, deactivated, created_at]
+      additionalProperties: false
+      properties:
+        did: { $ref: "#/components/schemas/SethuDid" }
+        team_id: { type: string }
+        team_name: { type: string }
+        subject_type: { $ref: "#/components/schemas/SubjectType" }
+        label: { type: [string, "null"], maxLength: 20 }
+        role: { oneOf: [{ $ref: "#/components/schemas/DidRole" }, { type: "null" }] }
+        deactivated: { type: boolean, description: As the chain's resolver reports it. }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+
+    AllowlistEntry:
+      type: object
+      required: [entry_id, team_name, email, note, created_by, created_at]
+      additionalProperties: false
+      properties:
+        entry_id: { type: string }
+        team_name: { type: [string, "null"] }
+        email: { type: [string, "null"], description: Lower case. }
+        note: { type: [string, "null"] }
+        created_by: { type: string, description: The operator's username, or `admin token`. }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+
+    TeamQuotas:
+      type: object
+      required: [quotas]
+      additionalProperties: false
+      properties:
+        quotas:
+          type: array
+          items:
+            type: object
+            required: [quota, used, limit, overridden]
+            additionalProperties: false
+            properties:
+              quota: { type: string, enum: [dids, active_dids, issuer_dids, schemas, credentials] }
+              used: { type: integer, minimum: 0 }
+              limit: { type: [integer, "null"], minimum: 1 }
+              overridden: { type: boolean, description: The operators set this team's value. }
+
+    AdminApiKey:
+      type: object
+      description: An API key as the operator sees it; never its secret or hash.
+      required: [key_id, team_id, team_name, label, status, created_at, decided_at, revoked_at, paused_at, pause_reason]
+      additionalProperties: false
+      properties:
+        key_id: { type: string }
+        team_id: { type: string }
+        team_name: { type: string }
+        label: { type: string }
+        status: { $ref: "#/components/schemas/ApiKeyStatus" }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        decided_at:
+          oneOf: [{ $ref: "#/components/schemas/TimestampMillis" }, { type: "null" }]
+          description: When the operator approved or rejected the key; null while pending and for keys the operator created.
+        revoked_at: { oneOf: [{ $ref: "#/components/schemas/TimestampMillis" }, { type: "null" }] }
+        paused_at: { oneOf: [{ $ref: "#/components/schemas/TimestampMillis" }, { type: "null" }] }
+        pause_reason: { type: [string, "null"] }
+
+    AdminApiKeyPage:
+      type: object
+      required: [items, next]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AdminApiKey" }
+        next: { type: [string, "null"], description: Pass as `after` for the next page; null on the last page. }
+
+    AdminDidPage:
+      type: object
+      required: [items, next]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AdminDid" }
+        next: { type: [string, "null"], description: Pass as `after` for the next page; null on the last page. }
+
+    AdminSchema:
+      type: object
+      description: |
+        A `Schema` with the team that registered it, its `status` and whether
+        the operator deleted it (`hidden`).
+      required: [schema_id, author_did, name, version, schema_hash, schema_uri, created_event_hash, created_at, document_url, status, team_id, team_name, hidden]
+      additionalProperties: false
+      properties:
+        schema_id: { type: string }
+        author_did: { $ref: "#/components/schemas/SethuDid" }
+        name: { type: string }
+        version: { type: string }
+        schema_hash: { $ref: "#/components/schemas/HashHex" }
+        schema_uri: { type: string, description: As recorded on chain. }
+        created_event_hash: { $ref: "#/components/schemas/HashHex" }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        document_url: { type: string, description: Where the schema document is served (the chain's `schema_uri`). }
+        credential_type: { type: string, description: From the stored document; absent if it does not match the chain's hash. }
+        disclosable:
+          type: array
+          items: { type: string }
+          description: From the stored document; absent if it does not match the chain's hash.
+        status: { $ref: "#/components/schemas/SchemaStatus" }
+        team_id: { type: string }
+        team_name: { type: string }
+        hidden: { type: boolean, description: "Deleted by the operator: left out of teams' lists. A deleted schema is `revoked`." }
+
+    AdminSchemaActionResult:
+      type: object
+      description: |
+        The schema after an operator action: an `AdminSchema` when the
+        chain's record can be read, else only the stored fields
+        (`schema_id`, `author_did`, `name`, `version`, `status`, the team
+        fields and `hidden`): the registration's outcome is unknown, or the
+        chain cannot be read. The action is done either way.
+      required: [schema_id, author_did, name, version, status, team_id, team_name, hidden]
+      additionalProperties: false
+      properties:
+        schema_id: { type: string }
+        author_did: { $ref: "#/components/schemas/SethuDid" }
+        name: { type: string }
+        version: { type: string }
+        schema_hash: { $ref: "#/components/schemas/HashHex" }
+        schema_uri: { type: string, description: As recorded on chain. }
+        created_event_hash: { $ref: "#/components/schemas/HashHex" }
+        created_at: { $ref: "#/components/schemas/TimestampMillis" }
+        document_url: { type: string, description: Where the schema document is served (the chain's `schema_uri`). }
+        credential_type: { type: string, description: From the stored document; absent if it does not match the chain's hash. }
+        disclosable:
+          type: array
+          items: { type: string }
+          description: From the stored document; absent if it does not match the chain's hash.
+        status: { $ref: "#/components/schemas/SchemaStatus" }
+        team_id: { type: string }
+        team_name: { type: string }
+        hidden: { type: boolean, description: "Deleted by the operator: left out of teams' lists. A deleted schema is `revoked`." }
+
+    AdminSchemaPage:
+      type: object
+      required: [items, next]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AdminSchema" }
+        next: { type: [string, "null"], description: Pass as `after` for the next page; null on the last page. }
+
+    AdminCredentialStatus:
+      type: string
+      enum: [active, revoked, suspended]
+
+    AdminCredential:
+      type: object
+      description: One team's stored copy of a credential, without the credential or its claims.
+      required: [credential_id, team_id, role, format, issuer_did, holder_did, schema_id, status, issued_at, valid_until]
+      additionalProperties: false
+      properties:
+        credential_id: { type: string }
+        team_id: { type: string }
+        role: { $ref: "#/components/schemas/CredentialRole" }
+        format: { $ref: "#/components/schemas/CredentialFormat" }
+        issuer_did: { type: string }
+        holder_did: { type: string }
+        schema_id: { type: string }
+        status: { $ref: "#/components/schemas/AdminCredentialStatus" }
+        issued_at: { $ref: "#/components/schemas/TimestampMillis", description: When this copy was stored. }
+        valid_until: { type: [string, "null"], format: date-time, description: The credential's `validUntil`; null when it has none. }
+
+    AdminCredentialPage:
+      type: object
+      required: [items, next]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AdminCredential" }
+        next: { type: [string, "null"], description: Pass as `after` for the next page; null on the last page. }
+
+    ChainCount:
+      type: [integer, "null"]
+      minimum: 0
+      description: Read from the chain; null while it cannot be reached.
+
+    AdminStats:
+      type: object
+      required: [teams, accounts, api_keys, dids, schemas, schemas_by_status, approved_issuers, credentials, chain]
+      additionalProperties: false
+      properties:
+        teams:
+          type: object
+          required: [active, disabled]
+          additionalProperties: false
+          properties:
+            active: { type: integer, minimum: 0 }
+            disabled: { type: integer, minimum: 0 }
+        accounts:
+          type: object
+          required: [pending, active, rejected]
+          additionalProperties: false
+          properties:
+            pending: { type: integer, minimum: 0 }
+            active: { type: integer, minimum: 0 }
+            rejected: { type: integer, minimum: 0 }
+        api_keys:
+          type: object
+          description: Unrevoked API keys awaiting approval, and those that work (rejected and revoked keys are not counted).
+          required: [pending, active]
+          additionalProperties: false
+          properties:
+            pending: { type: integer, minimum: 0 }
+            active: { type: integer, minimum: 0 }
+        dids:
+          type: object
+          description: Committed team DIDs by subject type (the operator's DID is not counted).
+          required: [Human, Organization, NonHuman]
+          additionalProperties: false
+          properties:
+            Human: { type: integer, minimum: 0 }
+            Organization: { type: integer, minimum: 0 }
+            NonHuman: { type: integer, minimum: 0 }
+        schemas: { type: integer, minimum: 0, description: Schemas stored by this platform. }
+        schemas_by_status:
+          type: object
+          description: Stored schemas by status; deleted schemas count as `revoked`.
+          required: [pending, active, rejected, revoked]
+          additionalProperties: false
+          properties:
+            pending: { type: integer, minimum: 0 }
+            active: { type: integer, minimum: 0 }
+            rejected: { type: integer, minimum: 0 }
+            revoked: { type: integer, minimum: 0 }
+        approved_issuers: { $ref: "#/components/schemas/ChainCount" }
+        credentials:
+          type: object
+          description: Credentials issued through this platform (each counted once), and how many of them are revoked or suspended on chain.
+          required: [issued, revoked, suspended]
+          additionalProperties: false
+          properties:
+            issued: { type: integer, minimum: 0 }
+            revoked: { $ref: "#/components/schemas/ChainCount" }
+            suspended: { $ref: "#/components/schemas/ChainCount" }
+        chain:
+          type: object
+          required: [status, height]
+          additionalProperties: false
+          properties:
+            status: { type: string, enum: [ok, unavailable] }
+            height:
+              type: [integer, "null"]
+              minimum: 0
+              description: The latest committed block height; null while the chain cannot be reached.
